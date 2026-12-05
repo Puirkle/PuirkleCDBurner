@@ -14,6 +14,8 @@ fn main() {
     winresource::WindowsResource::new()
         .set_icon("../branding/app.ico")
         .set("ProductName", "Puirkle CD Burner")
+        .set("CompanyName", "Puirkle")
+        .set("LegalCopyright", "© 2026 Puirkle")
         .set("FileDescription", "Puirkle CD Burner Setup")
         // asInvoker: no UAC prompt. Without this, Windows auto-elevates any exe named "Setup".
         .set_manifest(
