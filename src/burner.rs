@@ -238,6 +238,9 @@ pub fn diagnose(drive_id: &str) -> String {
             Ok(None) => line("✖ No writable disc in the drive (insert a blank CD-R)".into()),
             Err(e) => line(format!("✖ {e}")),
         }
+        if unfinished(&rec) {
+            line(format!("⚠ {UNFINISHED}"));
+        }
         if let Ok(tao) = CoCreateInstance::<_, IDiscFormat2TrackAtOnce>(&MsftDiscFormat2TrackAtOnce, None, CLSCTX_ALL) {
             match tao.IsCurrentMediaSupported(&rec) {
                 Ok(v) if v == VARIANT_TRUE => line("✔ Audio CD burning is supported with this disc".into()),
@@ -296,12 +299,90 @@ pub fn burn_audio(drive_id: &str, tracks: &[PathBuf], eject: bool, mut on_track:
         // Always finish the session, even on error, so the drive is released.
         let release = tao.ReleaseMedia().map_err(at("Finishing the disc"));
         result?;
-        release?;
+        if let Err(e) = release {
+            // Some drives write every track but refuse IMAPI's closing step.
+            // Close the session ourselves so the disc gets its table of contents.
+            drop(tao);
+            log("ReleaseMedia failed; closing the session directly");
+            if let Err(e2) = close_session(&rec) {
+                return Err(format!("{e}\n\nClosing it directly also failed: {e2}"));
+            }
+        }
         log("Audio CD done");
         if eject {
             let _ = rec.EjectMedia();
         }
         Ok(())
+    }
+}
+
+pub const UNFINISHED: &str = "This CD has songs on it but was never finished, so players can't read it. Press Finish disc.";
+
+/// True when the disc's last session is open: tracks written, no table of contents yet.
+unsafe fn unfinished(rec: &IDiscRecorder2) -> bool {
+    use windows::core::Interface;
+    let Ok(ex) = rec.cast::<IDiscRecorder2Ex>() else { return false };
+    let (mut p, mut n) = (std::ptr::null_mut(), 0u32);
+    if ex.GetDiscInformation(&mut p, &mut n).is_err() || p.is_null() {
+        return false;
+    }
+    let info = std::slice::from_raw_parts(p, n as usize).to_vec();
+    CoTaskMemFree(Some(p as *const _));
+    // Disc Information byte 2: bits 0-1 disc status, bits 2-3 last session state.
+    // Disc incomplete (1) with an incomplete or damaged last session (1/2), and at least one track.
+    let Some(&b) = info.get(2) else { return false };
+    let first_track_last_session = info.get(5).copied().unwrap_or(0);
+    let last_track_last_session = info.get(6).copied().unwrap_or(0);
+    b & 3 == 1 && matches!((b >> 2) & 3, 1 | 2) && last_track_last_session >= first_track_last_session && last_track_last_session > 0 && n > 6
+}
+
+/// CLOSE TRACK/SESSION straight to the drive: writes the lead-in and lead-out.
+unsafe fn close_session(rec: &IDiscRecorder2) -> Result<(), String> {
+    use windows::core::Interface;
+    let ex: IDiscRecorder2Ex = rec.cast().map_err(at("Closing the disc"))?;
+    let have_access = rec.AcquireExclusiveAccess(VARIANT_TRUE, &BSTR::from(CLIENT)).is_ok();
+    let mut sense = [0u8; 18];
+    // SYNCHRONIZE CACHE first, so everything the drive still holds is on the disc.
+    let _ = ex.SendCommandNoData(&[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut sense, 300);
+    // Close function 010b: close the session (finalizes a CD-R that isn't multisession).
+    let r = ex.SendCommandNoData(&[0x5B, 0, 0x02, 0, 0, 0, 0, 0, 0, 0], &mut sense, 900);
+    if have_access {
+        let _ = rec.ReleaseExclusiveAccess();
+    }
+    match r {
+        Ok(()) => {
+            log("Session closed directly");
+            Ok(())
+        }
+        Err(e) => {
+            log(&format!("Close session sense: {:02X?}", sense));
+            Err(at("Closing the disc")(e))
+        }
+    }
+}
+
+/// Finish a CD whose songs were written but whose burn stopped before the end.
+pub fn finish_disc(drive_id: &str, eject: bool) -> String {
+    let _lock = DRIVE_LOCK.lock().unwrap();
+    let _com = ComGuard::mta();
+    log(&format!("Finish disc on {drive_id}"));
+    unsafe {
+        let rec = match open_recorder(drive_id) {
+            Ok(r) => r,
+            Err(e) => return format!("✖ {e}"),
+        };
+        if !unfinished(&rec) {
+            return "✔ This disc doesn't need finishing.".into();
+        }
+        match close_session(&rec) {
+            Ok(()) => {
+                if eject {
+                    let _ = rec.EjectMedia();
+                }
+                "✔ Disc finished. Try it in a CD player.".into()
+            }
+            Err(e) => format!("✖ {e}"),
+        }
     }
 }
 

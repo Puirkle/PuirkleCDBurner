@@ -79,6 +79,7 @@ static TABLE: &[(&str, &str)] = &[
     ("🔍 Burner check", "🔍 ผลตรวจเครื่องเบิร์น"),
     ("Checking the burner…", "กำลังตรวจเครื่องเบิร์น…"),
     ("📋 Copy", "📋 คัดลอก"),
+    ("✔ Finish disc", "✔ ปิดแผ่นให้เสร็จ"),
     ("📄 Open log", "📄 เปิดไฟล์ log"),
     ("Close", "ปิด"),
     ("Getting ready…", "กำลังเตรียมพร้อม…"),

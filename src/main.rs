@@ -302,6 +302,17 @@ impl App {
         });
     }
 
+    fn start_finish(&mut self, ctx: &egui::Context) {
+        let Some(drive) = self.drives.get(self.drive).cloned() else { return };
+        self.check = Some(None);
+        let (shared, ctx, eject) = (self.shared.clone(), ctx.clone(), self.eject);
+        std::thread::spawn(move || {
+            let report = burner::finish_disc(&drive.id, eject);
+            shared.lock().unwrap().check = Some(report);
+            ctx.request_repaint();
+        });
+    }
+
     fn start_check(&mut self, ctx: &egui::Context) {
         let Some(drive) = self.drives.get(self.drive).cloned() else { return };
         self.check = Some(None);
@@ -652,7 +663,7 @@ impl App {
     }
 
     fn check_window(&mut self, ctx: &egui::Context) {
-        let mut close = false;
+        let (mut close, mut finish) = (false, false);
         egui::Window::new(th(self.t("🔍 Burner check")))
             .collapsible(false)
             .resizable(false)
@@ -673,6 +684,9 @@ impl App {
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
+                        if report.contains(burner::UNFINISHED) && ui.button(th(tr(self.lang, "✔ Finish disc"))).clicked() {
+                            finish = true;
+                        }
                         if ui.button(th(tr(self.lang, "📋 Copy"))).clicked() {
                             ui.ctx().copy_text(report.clone());
                         }
@@ -693,6 +707,9 @@ impl App {
             });
         if close {
             self.check = None;
+        }
+        if finish {
+            self.start_finish(ctx);
         }
     }
 
