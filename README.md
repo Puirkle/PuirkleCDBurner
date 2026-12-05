@@ -7,6 +7,8 @@ Paste YouTube links, they become MP3s, press **Burn**. Windows only.
 1. Run `puirkle-cd-burner.exe`. The first time, it sets up its built-in downloader
    (yt-dlp + FFmpeg, about 160 MB, one time only). Nothing else needs installing.
 2. Paste YouTube links into the box: one, many, or a whole playlist. They start downloading right away.
+   You can also add your own songs: **🎵 Add MP3 files…** or drag MP3 (or M4A, WAV, FLAC) files onto the window.
+   Your own files are never deleted by clean up.
 3. Put a blank disc in the burner. The app shows what's in the drive (CD-R, DVD-R…) and how much it holds.
 4. Choose **🎵 Audio CD** (plays in any CD player, 80 min, CD-R only) or
    **📁 MP3 disc** (about 120 songs on a CD-R; needs a car stereo that plays MP3).
@@ -18,6 +20,7 @@ Paste YouTube links, they become MP3s, press **Burn**. Windows only.
 - Songs are saved as constant 192 kbps MP3 with ID3v2.3 tags, which car stereos read best.
 - **Even volume** (on by default) makes every song equally loud, so you don't have to adjust the volume while driving.
 - Discs are burned at 16x and closed, which car players read more reliably.
+- **💿 Check CD** reads the disc in the drive and tells you if it's finished (closed), how many songs it has and how long each is.
 - The app warns you if the disc in the drive is a DVD or a CD-RW, because many car players can't read those. Use a **CD-R**.
 
 ## Thai / ภาษาไทย
@@ -36,6 +39,7 @@ Thai song titles display correctly.
 
 The error now says which step failed and gives its error code. Press **🔍 Check burner**: it tests the drive and disc
 without writing anything, and **📋 Copy** copies the result so you can send it.
+If a burn stopped at the very end, **🔍 Check burner** offers **✔ Finish disc** to close the CD without burning again.
 Every burn is logged to `%LOCALAPPDATA%\PuirkleCDBurner\burn-log.txt`.
 From a terminal, `PuirkleCDBurner.exe --check` prints the same check.
 

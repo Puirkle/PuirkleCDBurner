@@ -160,8 +160,12 @@ pub fn to_cd_audio(tools: &Tools, mp3: &Path, raw: &Path, even_volume: bool) -> 
 pub fn car_mp3(tools: &Tools, src: &Path, dst: &Path, track: usize, title: &str, even_volume: bool) -> Result<(), String> {
     let mut cmd = hidden(&tools.ffmpeg);
     cmd.args(["-y", "-v", "error", "-i"]).arg(src).args(["-map", "0:a:0", "-map_metadata", "0"]);
-    if even_volume {
-        cmd.args(["-af", EVEN_VOLUME, "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100", "-ac", "2"]);
+    let is_mp3 = src.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp3"));
+    if even_volume || !is_mp3 {
+        if even_volume {
+            cmd.args(["-af", EVEN_VOLUME]);
+        }
+        cmd.args(["-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100", "-ac", "2"]);
     } else {
         cmd.args(["-c:a", "copy"]);
     }
@@ -227,4 +231,22 @@ fn last_line(text: &str, fallback: &str) -> String {
         .last()
         .map(|l| l.trim_start_matches("ERROR:").trim().to_string())
         .unwrap_or_else(|| fallback.to_string())
+}
+
+/// File types that can be added from the user's computer.
+pub const AUDIO_EXTS: &[&str] = &["mp3", "m4a", "wav", "flac", "ogg", "aac", "wma"];
+
+pub fn is_audio_file(p: &Path) -> bool {
+    p.is_file() && p.extension().is_some_and(|e| AUDIO_EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// Length of an audio file in seconds, measured by FFprobe.
+pub fn duration(tools: &Tools, file: &Path) -> Option<f64> {
+    let probe = tools.ffmpeg.with_file_name("ffprobe.exe");
+    let out = hidden(&probe)
+        .args(["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1"])
+        .arg(file)
+        .output()
+        .ok()?;
+    decode(&out.stdout).trim().parse::<f64>().ok().filter(|d| *d > 0.0)
 }

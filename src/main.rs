@@ -44,6 +44,8 @@ struct Song {
     duration: Option<f64>,
     file: Option<PathBuf>,
     status: Status,
+    /// An MP3 the user added from their own files: never deleted by clean up.
+    local: bool,
 }
 
 impl Song {
@@ -210,6 +212,50 @@ impl App {
         *self.watch_drive.lock().unwrap() = self.drives.get(self.drive).map(|d| d.id.clone());
     }
 
+    /// Add audio files from the user's computer (file picker or drag and drop).
+    fn add_files(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| download::is_audio_file(p)).collect();
+        if paths.is_empty() {
+            return;
+        }
+        let mut added = Vec::new();
+        {
+            let mut sh = shared.lock().unwrap();
+            for p in paths {
+                let uid = NEXT_UID.fetch_add(1, Ordering::Relaxed);
+                let title = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                // Rough length until FFprobe has measured it (192 kbps).
+                let guess = std::fs::metadata(&p).map(|m| m.len() as f64 / MP3_BYTES_PER_SEC).ok();
+                sh.songs.push(Song { uid, url: String::new(), id: None, title, duration: guess, file: Some(p.clone()), status: Status::Ready, local: true });
+                added.push((uid, p));
+            }
+        }
+        let (shared, ctx) = (shared.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let Ok(tools) = tools::locate() else { return };
+            for (uid, p) in added {
+                let d = download::duration(&tools, &p);
+                if let Some(s) = shared.lock().unwrap().songs.iter_mut().find(|s| s.uid == uid) {
+                    match d {
+                        Some(d) => s.duration = Some(d),
+                        None => s.status = Status::Failed("Can't read this file".into()),
+                    }
+                }
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn pick_files(&self, ctx: &egui::Context) {
+        let (shared, ctx) = (self.shared.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            if let Some(files) = rfd::FileDialog::new().add_filter("Music", download::AUDIO_EXTS).set_title("Add MP3 files").pick_files() {
+                App::add_files(&shared, &ctx, files);
+                ctx.request_repaint();
+            }
+        });
+    }
+
     fn add_links(&mut self, text: &str) {
         let mut sh = self.shared.lock().unwrap();
         for url in text.split_whitespace().filter(|w| w.starts_with("http://") || w.starts_with("https://")) {
@@ -221,6 +267,7 @@ impl App {
                 duration: None,
                 file: None,
                 status: Status::Resolving,
+                local: false,
             });
         }
     }
@@ -313,6 +360,17 @@ impl App {
         });
     }
 
+    fn start_check_cd(&mut self, ctx: &egui::Context) {
+        let Some(drive) = self.drives.get(self.drive).cloned() else { return };
+        self.check = Some(None);
+        let (shared, ctx) = (self.shared.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let report = burner::check_cd(&drive.id);
+            shared.lock().unwrap().check = Some(report);
+            ctx.request_repaint();
+        });
+    }
+
     fn start_check(&mut self, ctx: &egui::Context) {
         let Some(drive) = self.drives.get(self.drive).cloned() else { return };
         self.check = Some(None);
@@ -338,7 +396,7 @@ impl App {
 /// list, and sweep temporary files. Returns the bytes freed.
 fn clean_after_burn(shared: &Arc<Mutex<Shared>>, burned: &[Song]) -> u64 {
     let mut freed = 0;
-    for s in burned {
+    for s in burned.iter().filter(|s| !s.local) {
         if let Some(f) = &s.file {
             let len = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
             if std::fs::remove_file(f).is_ok() {
@@ -469,6 +527,7 @@ fn download_worker(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
                                     id: Some(info.id),
                                     title: info.title,
                                     duration: info.duration,
+                                    local: false,
                                 }
                             })
                             .collect();
@@ -616,6 +675,16 @@ impl eframe::App for App {
                     self.add_links(&text);
                 }
             });
+            ui.horizontal(|ui| {
+                if ui.button(th(tr(self.lang, "🎵 Add MP3 files…"))).on_hover_text(th(tr(self.lang, "Add songs from your computer. You can also drag files onto this window."))).clicked() {
+                    self.pick_files(ctx);
+                }
+                ui.label(th(tr(self.lang, "or drag MP3 files here")));
+            });
+            let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+            if !dropped.is_empty() {
+                App::add_files(&self.shared, ctx, dropped);
+            }
             ui.add_space(6.0);
 
             self.song_list(ui, &songs, &plan, burning);
@@ -664,7 +733,7 @@ impl App {
 
     fn check_window(&mut self, ctx: &egui::Context) {
         let (mut close, mut finish) = (false, false);
-        egui::Window::new(th(self.t("🔍 Burner check")))
+        egui::Window::new(th(self.t("🔍 Check")))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -898,6 +967,9 @@ impl App {
                 if ui.add_enabled(!self.drives.is_empty(), egui::Button::new(th(tr(l, "🔍 Check burner")))).on_hover_text(th(tr(l, "Tests the burner and disc without writing anything."))).clicked() {
                     self.start_check(ctx);
                 }
+                if ui.add_enabled(!self.drives.is_empty() && !burning, egui::Button::new(th(tr(l, "💿 Check CD")))).on_hover_text(th(tr(l, "Reads the disc in the drive: is it finished, how many songs."))).clicked() {
+                    self.start_check_cd(ctx);
+                }
                 if ui.button(th(tr(l, "📂 Open MP3 folder"))).clicked() {
                     let _ = std::process::Command::new("explorer").arg(download::music_dir()).spawn();
                 }
@@ -913,7 +985,7 @@ impl App {
                     download::clean_leftovers();
                     // Songs whose file is gone have to be downloaded again.
                     for s in self.shared.lock().unwrap().songs.iter_mut() {
-                        if s.status == Status::Ready && s.file.as_ref().is_some_and(|f| !f.exists()) {
+                        if s.status == Status::Ready && !s.local && s.file.as_ref().is_some_and(|f| !f.exists()) {
                             s.file = None;
                             s.status = Status::Queued;
                         }
@@ -1024,7 +1096,7 @@ mod tests {
     use super::*;
 
     fn song(min: f64) -> Song {
-        Song { uid: NEXT_UID.fetch_add(1, Ordering::Relaxed), url: String::new(), id: None, title: "t".into(), duration: Some(min * 60.0), file: None, status: Status::Queued }
+        Song { uid: NEXT_UID.fetch_add(1, Ordering::Relaxed), url: String::new(), id: None, title: "t".into(), duration: Some(min * 60.0), file: None, status: Status::Queued, local: false }
     }
 
     #[test]

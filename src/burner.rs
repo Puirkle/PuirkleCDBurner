@@ -342,6 +342,7 @@ unsafe fn close_session(rec: &IDiscRecorder2) -> Result<(), String> {
     let ex: IDiscRecorder2Ex = rec.cast().map_err(at("Closing the disc"))?;
     let have_access = rec.AcquireExclusiveAccess(VARIANT_TRUE, &BSTR::from(CLIENT)).is_ok();
     let mut sense = [0u8; 18];
+    no_next_session(&ex);
     // SYNCHRONIZE CACHE first, so everything the drive still holds is on the disc.
     let _ = ex.SendCommandNoData(&[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut sense, 300);
     // Close function 010b: close the session (finalizes a CD-R that isn't multisession).
@@ -359,6 +360,117 @@ unsafe fn close_session(rec: &IDiscRecorder2) -> Result<(), String> {
             Err(at("Closing the disc")(e))
         }
     }
+}
+
+/// Set the drive's write parameters to "no next session", so closing the session
+/// finalizes the disc for good. Car players often can't read a disc left open
+/// for more sessions.
+unsafe fn no_next_session(ex: &IDiscRecorder2Ex) {
+    let mut sense = [0u8; 18];
+    let mut buf = [0u8; 255];
+    let mut got = 0u32;
+    // MODE SENSE(10), page 05h (Write Parameters).
+    if ex.SendCommandGetDataFromDevice(&[0x5A, 0, 0x05, 0, 0, 0, 0, 0, 255, 0], &mut sense, 30, &mut buf, &mut got).is_err() {
+        log("Write parameters: can't read");
+        return;
+    }
+    let block_desc = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let p = 8 + block_desc;
+    if (got as usize) < p + 4 || buf[p] & 0x3F != 0x05 {
+        log("Write parameters: unexpected reply");
+        return;
+    }
+    let page_len = buf[p + 1] as usize + 2;
+    if buf[p + 3] >> 6 == 0 {
+        return; // already "no next session"
+    }
+    buf[p + 3] &= 0x3F;
+    buf[p] &= 0x3F; // clear PS bit
+    buf[0] = 0; // mode data length is reserved for MODE SELECT
+    buf[1] = 0;
+    let len = (p + page_len).min(got as usize);
+    let cdb = [0x55, 0x10, 0, 0, 0, 0, 0, (len >> 8) as u8, len as u8, 0];
+    match ex.SendCommandSendDataToDevice(&cdb, &mut sense, 30, &buf[..len]) {
+        Ok(()) => log("Write parameters: set to close the disc for good"),
+        Err(e) => log(&format!("Write parameters: can't set (0x{:08X})", e.code().0 as u32)),
+    }
+}
+
+/// Read what is really on a disc: whether it is finished, and its tracks.
+pub fn check_cd(drive_id: &str) -> String {
+    let _lock = DRIVE_LOCK.lock().unwrap();
+    let _com = ComGuard::mta();
+    let mut out: Vec<String> = Vec::new();
+    unsafe {
+        let rec = match open_recorder(drive_id) {
+            Ok(r) => r,
+            Err(e) => return format!("✖ {e}"),
+        };
+        use windows::core::Interface;
+        let Ok(ex) = rec.cast::<IDiscRecorder2Ex>() else { return "✖ This burner can't be asked about the disc".into() };
+        let (mut p, mut n) = (std::ptr::null_mut(), 0u32);
+        if ex.GetDiscInformation(&mut p, &mut n).is_err() || p.is_null() {
+            return "✖ No disc in the drive (or the drive can't read it)".into();
+        }
+        let info = std::slice::from_raw_parts(p, n as usize).to_vec();
+        CoTaskMemFree(Some(p as *const _));
+        let status = info.get(2).copied().unwrap_or(0);
+        let finished = status & 3 == 2;
+        match (status & 3, (status >> 2) & 3) {
+            (0, _) => {
+                out.push("⚠ The disc is blank: nothing was burned on it.".into());
+                return out.join("\n");
+            }
+            (2, _) => out.push("✔ Disc is finished (closed). Every CD player can read it.".into()),
+            (1, 1) | (1, 2) => out.push(format!("✖ {UNFINISHED}")),
+            _ => out.push("⚠ Disc is closed but still open for more sessions. Older car players may not read it. Burn a new disc with this version.".into()),
+        }
+
+        // READ TOC, format 0: one 8-byte entry per track, then the lead-out (AAh).
+        let mut sense = [0u8; 18];
+        let mut toc = vec![0u8; 804];
+        let mut got = 0u32;
+        let cdb = [0x43, 0, 0, 0, 0, 0, 1, 0x03, 0x24, 0];
+        if let Err(e) = ex.SendCommandGetDataFromDevice(&cdb, &mut sense, 30, &mut toc, &mut got) {
+            out.push(format!("✖ Can't read the track list (0x{:08X}). The disc may be unfinished or unreadable.", e.code().0 as u32));
+            return out.join("\n");
+        }
+        let entries: Vec<(u8, bool, u32)> = toc[4..(got as usize).min(804)]
+            .chunks_exact(8)
+            .map(|d| (d[2], d[1] & 0x04 == 0, u32::from_be_bytes([d[4], d[5], d[6], d[7]])))
+            .collect();
+        let tracks: Vec<_> = entries.iter().filter(|e| e.0 != 0xAA).collect();
+        let audio = tracks.iter().filter(|t| t.1).count();
+        let data = tracks.len() - audio;
+        let lead_out = entries.iter().find(|e| e.0 == 0xAA).map(|e| e.2).unwrap_or(0);
+        let total = lead_out.saturating_sub(tracks.first().map(|t| t.2).unwrap_or(0)) as u64;
+        if audio > 0 && data == 0 {
+            out.push(format!("✔ Audio CD: {audio} songs, {} long", fmt_sectors(total)));
+        } else if data > 0 && audio == 0 {
+            out.push("✔ Data disc (MP3 disc): plays only in car stereos that support MP3".into());
+        } else if tracks.is_empty() {
+            out.push("✖ No tracks found on the disc".into());
+        } else {
+            out.push(format!("⚠ Mixed disc: {audio} audio + {data} data tracks"));
+        }
+        if audio > 0 {
+            let mut lens = Vec::new();
+            for (i, t) in tracks.iter().enumerate() {
+                let end = tracks.get(i + 1).map(|n| n.2).unwrap_or(lead_out);
+                lens.push(format!("{}. {}", t.0, fmt_sectors(end.saturating_sub(t.2) as u64)));
+            }
+            for row in lens.chunks(5) {
+                out.push(format!("   {}", row.join("   ")));
+            }
+        }
+        if finished && audio > 0 {
+            out.push("If the car still won't play it: car players are picky about blank discs. Try another CD-R brand \
+                      (Verbatim, TDK or Maxell), keep the disc clean, and check the car plays a store-bought CD."
+                .into());
+        }
+        log(&format!("CD check: {}", out.join(" | ")));
+    }
+    out.join("\n")
 }
 
 /// Finish a CD whose songs were written but whose burn stopped before the end.
