@@ -78,7 +78,9 @@ pub fn download(tools: &Tools, info: &Info, mut progress: impl FnMut(f32)) -> Re
     let target = mp3_path(info);
     let template = target.with_extension("%(ext)s").to_string_lossy().replace('%', "%%").replace("%%(ext)s", "%(ext)s");
     let mut child = hidden(&tools.ytdlp)
-        .args(["-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "0"])
+        // Constant 192 kbps: car stereos handle CBR best (VBR can skip or show wrong times).
+        .args(["-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "192K"])
+        .args(["--postprocessor-args", "ExtractAudio:-ar 44100 -id3v2_version 3"])
         .args(["--embed-metadata", "--no-playlist", "--no-warnings", "--newline", "--no-part"])
         .arg("--ffmpeg-location")
         .arg(tools.ffmpeg.parent().unwrap_or(Path::new(".")))
@@ -122,13 +124,19 @@ pub fn download(tools: &Tools, info: &Info, mut progress: impl FnMut(f32)) -> Re
     }
 }
 
+/// Loudness normalisation so every song plays at the same volume in the car.
+const EVEN_VOLUME: &str = "loudnorm=I=-14:TP=-1.5:LRA=11";
+
 /// Decode an MP3 to raw CD audio (44.1 kHz, 16-bit, stereo), padded to whole
 /// 2352-byte sectors and at least 4 seconds, which is what IMAPI2 wants.
-pub fn to_cd_audio(tools: &Tools, mp3: &Path, raw: &Path) -> Result<u64, String> {
-    let out = hidden(&tools.ffmpeg)
-        .args(["-y", "-v", "error", "-i"])
-        .arg(mp3)
-        .args(["-vn", "-f", "s16le", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2"])
+pub fn to_cd_audio(tools: &Tools, mp3: &Path, raw: &Path, even_volume: bool) -> Result<u64, String> {
+    let mut cmd = hidden(&tools.ffmpeg);
+    cmd.args(["-y", "-v", "error", "-i"]).arg(mp3).arg("-vn");
+    if even_volume {
+        cmd.args(["-af", EVEN_VOLUME]);
+    }
+    let out = cmd
+        .args(["-f", "s16le", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2"])
         .arg(raw)
         .output()
         .map_err(|e| e.to_string())?;
@@ -143,6 +151,73 @@ pub fn to_cd_audio(tools: &Tools, mp3: &Path, raw: &Path) -> Result<u64, String>
         f.write_all(&vec![0u8; pad as usize]).map_err(|e| e.to_string())?;
     }
     Ok(sectors)
+}
+
+/// Write a car-stereo-friendly copy of an MP3: constant 192 kbps, 44.1 kHz,
+/// ID3v2.3 + ID3v1 tags (what car units read), track number set, no cover art.
+/// With `even_volume` the song is re-encoded at a common loudness; otherwise
+/// the audio is copied as-is (fast) and only the tags are rewritten.
+pub fn car_mp3(tools: &Tools, src: &Path, dst: &Path, track: usize, title: &str, even_volume: bool) -> Result<(), String> {
+    let mut cmd = hidden(&tools.ffmpeg);
+    cmd.args(["-y", "-v", "error", "-i"]).arg(src).args(["-map", "0:a:0", "-map_metadata", "0"]);
+    if even_volume {
+        cmd.args(["-af", EVEN_VOLUME, "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100", "-ac", "2"]);
+    } else {
+        cmd.args(["-c:a", "copy"]);
+    }
+    let out = cmd
+        .args(["-id3v2_version", "3", "-write_id3v1", "1"])
+        .arg("-metadata")
+        .arg(format!("track={track}"))
+        .arg("-metadata")
+        .arg(format!("title={title}"))
+        .arg(dst)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(last_line(&String::from_utf8_lossy(&out.stderr), "FFmpeg could not prepare the MP3"))
+    }
+}
+
+/// Delete leftovers from burns that were interrupted (app closed, crash).
+pub fn clean_leftovers() {
+    if let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with("puirkle-cd-") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(music_dir()) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with(".burn-") || n.ends_with(".part") || n.ends_with(".webm") || n.ends_with(".m4a") {
+                let _ = if e.path().is_dir() { std::fs::remove_dir_all(e.path()) } else { std::fs::remove_file(e.path()) };
+            }
+        }
+    }
+}
+
+/// Total size of the saved MP3 folder, in bytes.
+pub fn music_dir_size() -> u64 {
+    std::fs::read_dir(music_dir())
+        .map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum())
+        .unwrap_or(0)
+}
+
+/// Delete all saved MP3s.
+pub fn clear_music_dir() -> usize {
+    let mut n = 0;
+    if let Ok(rd) = std::fs::read_dir(music_dir()) {
+        for e in rd.flatten() {
+            if e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("mp3")) && std::fs::remove_file(e.path()).is_ok() {
+                n += 1;
+            }
+        }
+    }
+    n
 }
 
 fn last_line(text: &str, fallback: &str) -> String {

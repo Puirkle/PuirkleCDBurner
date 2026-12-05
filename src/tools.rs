@@ -2,6 +2,7 @@
 //! (into %LOCALAPPDATA%\PuirkleCDBurner\tools) and keeps yt-dlp up to date.
 //! If yt-dlp.exe / ffmpeg.exe sit next to the app, those are used instead.
 
+use crate::i18n::{tr, Lang};
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -50,23 +51,23 @@ pub fn locate() -> Result<Tools, String> {
 
 /// Make sure both tools exist, downloading what's missing. `status` gets
 /// human-readable progress. Then updates yt-dlp (YouTube changes often).
-pub fn setup(status: &dyn Fn(String)) -> Result<(), String> {
+pub fn setup(lang: Lang, status: &dyn Fn(String)) -> Result<(), String> {
     let dir = tools_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
     if find("yt-dlp.exe").is_none() {
         let tmp = dir.join("yt-dlp.exe.part");
-        fetch(YTDLP_URL, &tmp, &|p| status(format!("First-time setup: downloading yt-dlp… {p}%")))?;
+        fetch(YTDLP_URL, &tmp, &|p| status(tr(lang, "First-time setup: downloading yt-dlp… {p}%").replace("{p}", &p.to_string())))?;
         std::fs::rename(&tmp, dir.join("yt-dlp.exe")).map_err(|e| e.to_string())?;
     } else if let Some(y) = find("yt-dlp.exe") {
-        status("Checking for yt-dlp updates…".into());
+        status(tr(lang, "Checking for yt-dlp updates…").into());
         let _ = hidden(&y).arg("-U").output();
     }
 
     if find("ffmpeg.exe").is_none() {
         let zip_path = dir.join("ffmpeg.zip.part");
-        fetch(FFMPEG_URL, &zip_path, &|p| status(format!("First-time setup: downloading FFmpeg… {p}%")))?;
-        status("First-time setup: unpacking FFmpeg…".into());
+        fetch(FFMPEG_URL, &zip_path, &|p| status(tr(lang, "First-time setup: downloading FFmpeg… {p}%").replace("{p}", &p.to_string())))?;
+        status(tr(lang, "First-time setup: unpacking FFmpeg…").into());
         let r = unzip_bins(&zip_path, &dir, &["ffmpeg.exe", "ffprobe.exe"]);
         let _ = std::fs::remove_file(&zip_path);
         r?;

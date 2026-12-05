@@ -1,18 +1,30 @@
 //! Burning with IMAPI2, the CD/DVD engine built into Windows.
 
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use windows::core::{BSTR, HSTRING};
-use windows::Win32::System::Variant::{VariantClear, VariantToStringAlloc, VARIANT};
-use windows::Win32::Foundation::{VARIANT_BOOL, VARIANT_TRUE};
+use windows::Win32::Foundation::{VARIANT_BOOL, VARIANT_FALSE, VARIANT_TRUE};
 use windows::Win32::Storage::Imapi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Ole::{SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
+use windows::Win32::System::Variant::{VariantClear, VariantToStringAlloc, VARIANT};
 use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
 
 /// A full 80-minute CD-R, in 1/75-second sectors.
 pub const CD_SECTORS: u64 = 80 * 60 * 75;
 /// IMAPI puts a 2-second gap before each track.
 pub const GAP_SECTORS: u64 = 150;
+/// Burn speed for car-friendly discs: 16x CD (75 sectors/s = 1x). Slower burns
+/// read more reliably in car players. Drives that can't do it pick the closest.
+const CD_SPEED: i32 = 16 * 75;
+/// DVD 4x (1x DVD = 675 sectors/s).
+const DVD_SPEED: i32 = 4 * 675;
+const CLIENT: &str = "PuirkleCDBurner";
+
+/// Only one thing talks to the drive at a time: the disc watcher must never
+/// poke the drive while a burn is running.
+static DRIVE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone)]
 pub struct Drive {
@@ -22,9 +34,11 @@ pub struct Drive {
 
 struct ComGuard;
 impl ComGuard {
-    fn new() -> Self {
+    /// Burns run in the multithreaded apartment: IMAPI2 does its work on its own
+    /// threads, and an STA thread without a message loop can make it fail.
+    fn mta() -> Self {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
         ComGuard
     }
@@ -35,20 +49,49 @@ impl Drop for ComGuard {
     }
 }
 
-fn err(e: windows::core::Error) -> String {
-    let msg = e.message().trim().to_string();
-    if msg.is_empty() { format!("Burner error 0x{:08X}", e.code().0) } else { msg }
+/// Turn a COM error into "Step: message (0xCODE)" plus a hint for common causes.
+fn at(step: &'static str) -> impl Fn(windows::core::Error) -> String {
+    move |e| {
+        let code = e.code().0 as u32;
+        let msg = e.message().trim().to_string();
+        let msg = if msg.is_empty() { "unknown error".to_string() } else { msg };
+        let hint = match code {
+            0x8000_4005 => "\n\nTips: try a different brand of blank CD-R, close other burning or media apps, \
+                            and unplug/replug a USB burner. Then press 🔍 Check burner.",
+            0x8007_0005 => "\n\nAnother program has the drive. Close Windows Media Player, File Explorer burn windows and other burning apps.",
+            0xC0AA_0202 | 0xC0AA_0203 => "\n\nPut a blank CD-R in the drive and try again.",
+            _ => "",
+        };
+        let text = format!("{step}: {msg} (0x{code:08X}){hint}");
+        log(&format!("ERROR {text}"));
+        text
+    }
+}
+
+/// Append a line to %LOCALAPPDATA%\PuirkleCDBurner\burn-log.txt.
+pub fn log(line: &str) {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path()) {
+        let _ = writeln!(f, "{:04}-{:02}-{:02} {:02}:{:02}:{:02}  {line}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    }
+}
+
+pub fn log_path() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    let dir = PathBuf::from(base).join("PuirkleCDBurner");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("burn-log.txt")
 }
 
 /// List CD/DVD writers. Runs on its own thread so COM setup can't clash with the UI.
 pub fn list_drives() -> Result<Vec<Drive>, String> {
     std::thread::spawn(|| unsafe {
-        let _com = ComGuard::new();
-        let master: IDiscMaster2 = CoCreateInstance(&MsftDiscMaster2, None, CLSCTX_ALL).map_err(err)?;
+        let _com = ComGuard::mta();
+        let master: IDiscMaster2 = CoCreateInstance(&MsftDiscMaster2, None, CLSCTX_ALL).map_err(at("Looking for burners"))?;
         let mut drives = Vec::new();
-        for i in 0..master.Count().map_err(err)? {
-            let id = master.get_Item(i).map_err(err)?;
-            let rec = open_recorder(&id.to_string())?;
+        for i in 0..master.Count().map_err(at("Looking for burners"))? {
+            let id = master.get_Item(i).map_err(at("Looking for burners"))?;
+            let Ok(rec) = open_recorder(&id.to_string()) else { continue };
             let letter = drive_letter(&rec).unwrap_or_default();
             let vendor = rec.VendorId().map(|s| s.to_string()).unwrap_or_default();
             let product = rec.ProductId().map(|s| s.to_string()).unwrap_or_default();
@@ -64,8 +107,8 @@ pub fn list_drives() -> Result<Vec<Drive>, String> {
 }
 
 unsafe fn open_recorder(id: &str) -> Result<IDiscRecorder2, String> {
-    let rec: IDiscRecorder2 = CoCreateInstance(&MsftDiscRecorder2, None, CLSCTX_ALL).map_err(err)?;
-    rec.InitializeDiscRecorder(&BSTR::from(id)).map_err(err)?;
+    let rec: IDiscRecorder2 = CoCreateInstance(&MsftDiscRecorder2, None, CLSCTX_ALL).map_err(at("Opening the burner"))?;
+    rec.InitializeDiscRecorder(&BSTR::from(id)).map_err(at("Opening the burner"))?;
     Ok(rec)
 }
 
@@ -105,46 +148,43 @@ impl Disc {
     }
 }
 
-/// Look at the disc in the drive. `Ok(None)` = drive is empty or the disc can't be written.
-pub fn disc_info(drive_id: &str) -> Result<Option<Disc>, String> {
-    unsafe {
-        let rec = open_recorder(drive_id)?;
-        let data: IDiscFormat2Data = CoCreateInstance(&MsftDiscFormat2Data, None, CLSCTX_ALL).map_err(err)?;
-        if data.IsCurrentMediaSupported(&rec).map_err(err)? != VARIANT_TRUE {
-            return Ok(None);
-        }
-        data.SetRecorder(&rec).map_err(err)?;
-        let t = data.CurrentPhysicalMediaType().map_err(err)?;
-        let (kind, is_cd) = match t {
-            IMAPI_MEDIA_TYPE_CDR => ("CD-R", true),
-            IMAPI_MEDIA_TYPE_CDRW => ("CD-RW", true),
-            IMAPI_MEDIA_TYPE_DVDPLUSR => ("DVD+R", false),
-            IMAPI_MEDIA_TYPE_DVDPLUSRW => ("DVD+RW", false),
-            IMAPI_MEDIA_TYPE_DVDDASHR => ("DVD-R", false),
-            IMAPI_MEDIA_TYPE_DVDDASHRW => ("DVD-RW", false),
-            IMAPI_MEDIA_TYPE_DVDPLUSR_DUALLAYER | IMAPI_MEDIA_TYPE_DVDDASHR_DUALLAYER | IMAPI_MEDIA_TYPE_DVDPLUSRW_DUALLAYER => ("DVD DL", false),
-            IMAPI_MEDIA_TYPE_DVDRAM => ("DVD-RAM", false),
-            IMAPI_MEDIA_TYPE_BDR | IMAPI_MEDIA_TYPE_BDRE => ("Blu-ray", false),
-            _ => ("disc", false),
-        };
-        let blank = data.MediaHeuristicallyBlank().map(|b| b == VARIANT_TRUE).unwrap_or(false);
-        let sectors = data.TotalSectorsOnMedia().map_err(err)?.max(0) as u64;
-        Ok(Some(Disc { kind, is_cd, blank, sectors }))
+fn media_kind(t: IMAPI_MEDIA_PHYSICAL_TYPE) -> (&'static str, bool) {
+    match t {
+        IMAPI_MEDIA_TYPE_CDR => ("CD-R", true),
+        IMAPI_MEDIA_TYPE_CDRW => ("CD-RW", true),
+        IMAPI_MEDIA_TYPE_DVDPLUSR => ("DVD+R", false),
+        IMAPI_MEDIA_TYPE_DVDPLUSRW => ("DVD+RW", false),
+        IMAPI_MEDIA_TYPE_DVDDASHR => ("DVD-R", false),
+        IMAPI_MEDIA_TYPE_DVDDASHRW => ("DVD-RW", false),
+        IMAPI_MEDIA_TYPE_DVDPLUSR_DUALLAYER | IMAPI_MEDIA_TYPE_DVDDASHR_DUALLAYER | IMAPI_MEDIA_TYPE_DVDPLUSRW_DUALLAYER => ("DVD DL", false),
+        IMAPI_MEDIA_TYPE_DVDRAM => ("DVD-RAM", false),
+        IMAPI_MEDIA_TYPE_BDR | IMAPI_MEDIA_TYPE_BDRE => ("Blu-ray", false),
+        _ => ("disc", false),
     }
 }
 
-/// Keep `slot` up to date with the disc in `drive` (polls every few seconds).
-pub fn watch_disc(
-    drive: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    mut on_change: impl FnMut(Option<Disc>),
-) {
-    let _com = ComGuard::new();
+unsafe fn disc_info_locked(drive_id: &str) -> Result<Option<Disc>, String> {
+    let rec = open_recorder(drive_id)?;
+    let data: IDiscFormat2Data = CoCreateInstance(&MsftDiscFormat2Data, None, CLSCTX_ALL).map_err(at("Reading the disc"))?;
+    if data.IsCurrentMediaSupported(&rec).map_err(at("Reading the disc"))? != VARIANT_TRUE {
+        return Ok(None);
+    }
+    data.SetRecorder(&rec).map_err(at("Reading the disc"))?;
+    let (kind, is_cd) = media_kind(data.CurrentPhysicalMediaType().map_err(at("Reading the disc"))?);
+    let blank = data.MediaHeuristicallyBlank().map(|b| b == VARIANT_TRUE).unwrap_or(false);
+    let sectors = data.TotalSectorsOnMedia().map_err(at("Reading the disc"))?.max(0) as u64;
+    Ok(Some(Disc { kind, is_cd, blank, sectors }))
+}
+
+/// Keep watching the disc in `drive` (polls every few seconds, never during a burn).
+pub fn watch_disc(drive: std::sync::Arc<Mutex<Option<String>>>, mut on_change: impl FnMut(Option<Disc>)) {
+    let _com = ComGuard::mta();
     let mut last: Option<Option<Disc>> = None;
     loop {
-        if !paused.load(std::sync::atomic::Ordering::Relaxed) {
+        // try_lock: if a burn holds the drive, skip this round instead of waiting.
+        if let Ok(_g) = DRIVE_LOCK.try_lock() {
             let id = drive.lock().unwrap().clone();
-            let now = id.and_then(|id| disc_info(&id).ok().flatten());
+            let now = id.and_then(|id| unsafe { disc_info_locked(&id) }.ok().flatten());
             if last.as_ref() != Some(&now) {
                 on_change(now.clone());
                 last = Some(now);
@@ -154,49 +194,110 @@ pub fn watch_disc(
     }
 }
 
-fn no_disc_hint(e: String) -> String {
-    format!("{e}\n\nPut a blank CD-R in the drive and try again.")
+/// A safe check of the burner that writes nothing: drive, disc, exclusive access.
+pub fn diagnose(drive_id: &str) -> String {
+    let _lock = DRIVE_LOCK.lock().unwrap();
+    let _com = ComGuard::mta();
+    let mut out = Vec::new();
+    let mut line = |s: String| {
+        log(&format!("CHECK {s}"));
+        out.push(s);
+    };
+    unsafe {
+        let rec = match open_recorder(drive_id) {
+            Ok(r) => r,
+            Err(e) => {
+                line(format!("✖ {e}"));
+                return out.join("\n");
+            }
+        };
+        let get = |r: windows::core::Result<BSTR>| r.map(|s| s.to_string().trim().to_string()).unwrap_or_default();
+        line(format!(
+            "✔ Burner: {} {} (firmware {}) {}",
+            get(rec.VendorId()),
+            get(rec.ProductId()),
+            get(rec.ProductRevision()),
+            drive_letter(&rec).unwrap_or_default()
+        ));
+        match rec.AcquireExclusiveAccess(VARIANT_FALSE, &BSTR::from(CLIENT)) {
+            Ok(()) => {
+                let _ = rec.ReleaseExclusiveAccess();
+                line("✔ No other program is using the drive".into());
+            }
+            Err(e) => line(format!("✖ {}", at("Another program is using the drive")(e))),
+        }
+        match disc_info_locked(drive_id) {
+            Ok(Some(d)) => line(format!(
+                "{} Disc: {} {}, {} / {:.0} MB",
+                if d.blank { "✔" } else { "⚠" },
+                d.kind,
+                if d.blank { "blank" } else { "NOT blank (needs a new disc)" },
+                fmt_sectors(d.sectors),
+                d.data_bytes() as f64 / 1048576.0
+            )),
+            Ok(None) => line("✖ No writable disc in the drive (insert a blank CD-R)".into()),
+            Err(e) => line(format!("✖ {e}")),
+        }
+        if let Ok(tao) = CoCreateInstance::<_, IDiscFormat2TrackAtOnce>(&MsftDiscFormat2TrackAtOnce, None, CLSCTX_ALL) {
+            match tao.IsCurrentMediaSupported(&rec) {
+                Ok(v) if v == VARIANT_TRUE => line("✔ Audio CD burning is supported with this disc".into()),
+                Ok(_) => line("⚠ This disc can't be used for an Audio CD (needs a blank CD-R)".into()),
+                Err(e) => line(format!("✖ {}", at("Checking Audio CD support")(e))),
+            }
+        }
+    }
+    line(format!("Log file: {}", log_path().display()));
+    out.join("\n")
 }
 
 /// Burn raw 44.1 kHz PCM files (sector-padded) as an Audio CD, one track each.
 /// `on_track(n)` is called as track n (1-based) starts.
-pub fn burn_audio(drive_id: &str, tracks: &[std::path::PathBuf], eject: bool, mut on_track: impl FnMut(usize)) -> Result<(), String> {
+pub fn burn_audio(drive_id: &str, tracks: &[PathBuf], eject: bool, mut on_track: impl FnMut(usize)) -> Result<(), String> {
+    let _lock = DRIVE_LOCK.lock().unwrap();
+    let _com = ComGuard::mta();
+    log(&format!("Audio CD burn: {} tracks on {drive_id}", tracks.len()));
     unsafe {
-        let _com = ComGuard::new();
         let rec = open_recorder(drive_id)?;
-        let tao: IDiscFormat2TrackAtOnce = CoCreateInstance(&MsftDiscFormat2TrackAtOnce, None, CLSCTX_ALL).map_err(err)?;
-        if tao.IsCurrentMediaSupported(&rec).map_err(err)? != VARIANT_TRUE {
+        let tao: IDiscFormat2TrackAtOnce = CoCreateInstance(&MsftDiscFormat2TrackAtOnce, None, CLSCTX_ALL).map_err(at("Starting the Audio CD burner"))?;
+        if tao.IsCurrentMediaSupported(&rec).map_err(at("Checking the disc"))? != VARIANT_TRUE {
             return Err("No blank CD-R found in the drive.\n\nAudio CDs need a blank CD-R (not a DVD or a used disc).".into());
         }
-        tao.SetRecorder(&rec).map_err(err)?;
-        tao.SetClientName(&BSTR::from("PuirkleCDBurner")).map_err(err)?;
-        tao.PrepareMedia().map_err(|e| no_disc_hint(err(e)))?;
+        tao.SetRecorder(&rec).map_err(at("Selecting the burner"))?;
+        tao.SetClientName(&BSTR::from(CLIENT)).map_err(at("Selecting the burner"))?;
+        // Close the disc so every CD player (car stereos too) can read it.
+        let _ = tao.SetDoNotFinalizeMedia(VARIANT_FALSE);
+
+        // Preparing can fail right after a disc is inserted while the drive spins up; retry once.
+        if let Err(e) = tao.PrepareMedia() {
+            log(&format!("PrepareMedia failed once (0x{:08X}), retrying", e.code().0 as u32));
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            tao.PrepareMedia().map_err(at("Preparing the disc"))?;
+        }
+        if let Err(e) = tao.SetWriteSpeed(CD_SPEED, VARIANT_FALSE) {
+            log(&format!("SetWriteSpeed ignored (0x{:08X})", e.code().0 as u32));
+        }
 
         let result = (|| {
-            let free = tao.FreeSectorsOnMedia().map_err(err)? as u64;
-            let mut need = 0u64;
-            for t in tracks {
-                need += std::fs::metadata(t).map(|m| m.len() / 2352).unwrap_or(0) + GAP_SECTORS;
-            }
+            let free = tao.FreeSectorsOnMedia().map_err(at("Checking free space"))? as u64;
+            let need: u64 = tracks.iter().map(|t| std::fs::metadata(t).map(|m| m.len() / 2352).unwrap_or(0) + GAP_SECTORS).sum();
+            log(&format!("Need {need} sectors, disc has {free}"));
             if need > free {
-                return Err(format!(
-                    "These songs are {} long but the disc only fits {}. Remove some songs.",
-                    fmt_sectors(need),
-                    fmt_sectors(free)
-                ));
+                return Err(format!("These songs are {} long but the disc only fits {}. Remove some songs.", fmt_sectors(need), fmt_sectors(free)));
             }
             for (i, t) in tracks.iter().enumerate() {
                 on_track(i + 1);
                 let stream = SHCreateStreamOnFileEx(&HSTRING::from(t.as_os_str()), (STGM_READ | STGM_SHARE_DENY_WRITE).0, 0, false, None)
-                    .map_err(err)?;
-                tao.AddAudioTrack(&stream).map_err(err)?;
+                    .map_err(at("Opening a song for burning"))?;
+                tao.AddAudioTrack(&stream).map_err(|e| at("Writing a track")(e).replacen("Writing a track", &format!("Writing track {}", i + 1), 1))?;
+                log(&format!("Track {} written", i + 1));
             }
             Ok(())
         })();
         // Always finish the session, even on error, so the drive is released.
-        let release = tao.ReleaseMedia().map_err(err);
+        let release = tao.ReleaseMedia().map_err(at("Finishing the disc"));
         result?;
         release?;
+        log("Audio CD done");
         if eject {
             let _ = rec.EjectMedia();
         }
@@ -206,31 +307,39 @@ pub fn burn_audio(drive_id: &str, tracks: &[std::path::PathBuf], eject: bool, mu
 
 /// Burn every file in `folder` as a data disc (MP3 CD).
 pub fn burn_data(drive_id: &str, folder: &Path, label: &str, eject: bool) -> Result<(), String> {
+    let _lock = DRIVE_LOCK.lock().unwrap();
+    let _com = ComGuard::mta();
+    log(&format!("MP3 disc burn from {} on {drive_id}", folder.display()));
     unsafe {
-        let _com = ComGuard::new();
         let rec = open_recorder(drive_id)?;
-        let data: IDiscFormat2Data = CoCreateInstance(&MsftDiscFormat2Data, None, CLSCTX_ALL).map_err(err)?;
-        if data.IsCurrentMediaSupported(&rec).map_err(err)? != VARIANT_TRUE {
-            return Err("No writable disc found in the drive.\n\nPut in a blank CD-R (or DVD-R) and try again.".into());
+        let data: IDiscFormat2Data = CoCreateInstance(&MsftDiscFormat2Data, None, CLSCTX_ALL).map_err(at("Starting the data burner"))?;
+        if data.IsCurrentMediaSupported(&rec).map_err(at("Checking the disc"))? != VARIANT_TRUE {
+            return Err("No writable disc found in the drive.\n\nPut in a blank CD-R and try again.".into());
         }
-        data.SetRecorder(&rec).map_err(err)?;
-        data.SetClientName(&BSTR::from("PuirkleCDBurner")).map_err(err)?;
-        if data.MediaHeuristicallyBlank().map_err(err)? != VARIANT_TRUE {
+        data.SetRecorder(&rec).map_err(at("Selecting the burner"))?;
+        data.SetClientName(&BSTR::from(CLIENT)).map_err(at("Selecting the burner"))?;
+        if data.MediaHeuristicallyBlank().map_err(at("Checking the disc"))? != VARIANT_TRUE {
             return Err("The disc in the drive is not blank. Insert a blank CD-R.".into());
         }
-        data.SetForceMediaToBeClosed(VARIANT_BOOL::from(true)).map_err(err)?;
+        // Closed disc = readable by car stereos.
+        data.SetForceMediaToBeClosed(VARIANT_BOOL::from(true)).map_err(at("Setting up the disc"))?;
+        let (_, is_cd) = media_kind(data.CurrentPhysicalMediaType().unwrap_or(IMAPI_MEDIA_TYPE_UNKNOWN));
+        if let Err(e) = data.SetWriteSpeed(if is_cd { CD_SPEED } else { DVD_SPEED }, VARIANT_FALSE) {
+            log(&format!("SetWriteSpeed ignored (0x{:08X})", e.code().0 as u32));
+        }
 
-        let fsi: IFileSystemImage = CoCreateInstance(&MsftFileSystemImage, None, CLSCTX_ALL).map_err(err)?;
-        fsi.ChooseImageDefaults(&rec).map_err(err)?;
-        fsi.SetFileSystemsToCreate(FsiFileSystems(FsiFileSystemISO9660.0 | FsiFileSystemJoliet.0)).map_err(err)?;
-        fsi.SetVolumeName(&BSTR::from(label)).map_err(err)?;
+        let fsi: IFileSystemImage = CoCreateInstance(&MsftFileSystemImage, None, CLSCTX_ALL).map_err(at("Building the disc layout"))?;
+        fsi.ChooseImageDefaults(&rec).map_err(at("Building the disc layout"))?;
+        fsi.SetFileSystemsToCreate(FsiFileSystems(FsiFileSystemISO9660.0 | FsiFileSystemJoliet.0)).map_err(at("Building the disc layout"))?;
+        fsi.SetVolumeName(&BSTR::from(label)).map_err(at("Building the disc layout"))?;
         fsi.Root()
-            .map_err(err)?
+            .map_err(at("Building the disc layout"))?
             .AddTree(&BSTR::from(folder.to_string_lossy().as_ref()), VARIANT_BOOL::from(false))
-            .map_err(|e| format!("{}\n\nThe songs probably don't fit on this disc. Remove some.", err(e)))?;
-        let image = fsi.CreateResultImage().map_err(err)?;
-        let stream = image.ImageStream().map_err(err)?;
-        data.Write(&stream).map_err(err)?;
+            .map_err(|e| format!("{}\n\nThe songs probably don't fit on this disc. Remove some.", at("Adding songs to the disc")(e)))?;
+        let image = fsi.CreateResultImage().map_err(at("Building the disc image"))?;
+        let stream = image.ImageStream().map_err(at("Building the disc image"))?;
+        data.Write(&stream).map_err(at("Writing the disc"))?;
+        log("MP3 disc done");
         if eject {
             let _ = rec.EjectMedia();
         }

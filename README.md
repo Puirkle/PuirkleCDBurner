@@ -9,21 +9,48 @@ Paste YouTube links, they become MP3s, press **Burn**. Windows only.
 2. Paste YouTube links into the box: one, many, or a whole playlist. They start downloading right away.
 3. Put a blank disc in the burner. The app shows what's in the drive (CD-R, DVD-R…) and how much it holds.
 4. Choose **🎵 Audio CD** (plays in any CD player, 80 min, CD-R only) or
-   **📁 MP3 disc** (CD-R holds ~150 songs, DVD-R ~1000; needs an MP3-capable player).
+   **📁 MP3 disc** (about 120 songs on a CD-R; needs a car stereo that plays MP3).
 5. Press **🔥 Burn**. If songs are still downloading, it waits and burns automatically when they're done.
+
+## Made for the car 🚗
+
+- **🎵 Audio CD** plays in every car stereo. **📁 MP3 disc** fits about 120 songs on one CD-R, if your stereo plays MP3.
+- Songs are saved as constant 192 kbps MP3 with ID3v2.3 tags, which car stereos read best.
+- **Even volume** (on by default) makes every song equally loud, so you don't have to adjust the volume while driving.
+- Discs are burned at 16x and closed, which car players read more reliably.
+- The app warns you if the disc in the drive is a DVD or a CD-RW, because many car players can't read those. Use a **CD-R**.
+
+## Thai / ภาษาไทย
+
+The app switches to Thai automatically when Windows is set to Thai. Use the **🌐** button at the top right to switch languages.
+Thai song titles display correctly.
+
+แอปจะเป็นภาษาไทยอัตโนมัติถ้า Windows ตั้งเป็นภาษาไทย หรือกดปุ่ม **🌐** มุมขวาบนเพื่อสลับภาษา
+
+## Storage
+
+**Auto clean up** (on by default) deletes the burned songs' MP3s and temporary files once the burn succeeds.
+**🗑 Clean up** deletes all saved MP3s at any time. Leftover files from interrupted burns are removed when the app starts.
+
+## If a burn fails
+
+The error now says which step failed and gives its error code. Press **🔍 Check burner**: it tests the drive and disc
+without writing anything, and **📋 Copy** copies the result so you can send it.
+Every burn is logged to `%LOCALAPPDATA%\PuirkleCDBurner\burn-log.txt`.
+From a terminal, `PuirkleCDBurner.exe --check` prints the same check.
 
 ## When the disc is full
 
 The bar at the bottom fills up as you add songs. It turns yellow at 90% and red when full.
 When a song won't fit you get a **"Disc is full!"** popup, a warning sound and a flashing taskbar button.
 Songs that don't fit are marked ⛔ and left off the disc. From the popup you can remove them
-or switch to an MP3 disc, which fits about 10× more.
+or switch to an MP3 disc, which fits about 6× more.
 
 The limit follows the disc that's actually in the drive. With no disc in, it assumes an 80-minute / 700 MB CD-R.
 
 ## Where things go
 
-- MP3s: `%USERPROFILE%\Music\PuirkleCDBurner` (**📂 Open MP3 folder**). Songs you already downloaded are reused, not downloaded again.
+- MP3s: `%USERPROFILE%\Music\PuirkleCDBurner` (**📂 Open MP3 folder**). Songs you already downloaded are reused unless they were cleaned up.
 - Built-in tools: `%LOCALAPPDATA%\PuirkleCDBurner\tools`. yt-dlp updates itself each launch, so YouTube keeps working.
 - Want it fully offline? Put `yt-dlp.exe`, `ffmpeg.exe` and `ffprobe.exe` next to the app (or in a `tools\` folder beside it) and those get used instead.
 
