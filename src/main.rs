@@ -993,7 +993,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([960.0, 680.0]).with_min_inner_size([760.0, 500.0]).with_title("Puirkle CD Burner").with_icon({
+        viewport: egui::ViewportBuilder::default().with_inner_size([940.0, 600.0]).with_min_inner_size([720.0, 440.0]).with_title("Puirkle CD Burner").with_icon({
             let (rgba, width, height) = decode_icon();
             egui::IconData { rgba, width, height }
         }),

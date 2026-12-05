@@ -1,6 +1,6 @@
 //! YouTube link -> song info -> MP3 file, via yt-dlp + FFmpeg.
 
-use crate::tools::{hidden, Tools};
+use crate::tools::{decode, hidden, Tools};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -51,12 +51,12 @@ fn single_video(url: &str) -> bool {
 /// Turn one pasted link into one or more songs (playlists are expanded).
 pub fn resolve(tools: &Tools, url: &str) -> Result<Vec<Info>, String> {
     let mut cmd = hidden(&tools.ytdlp);
-    cmd.args(["--flat-playlist", "--no-warnings", "--print", "%(id)s\t%(duration)s\t%(title)s"]);
+    cmd.args(["--encoding", "utf-8", "--flat-playlist", "--no-warnings", "--print", "%(id)s\t%(duration)s\t%(title)s"]);
     if single_video(url) {
         cmd.arg("--no-playlist");
     }
     let out = cmd.arg("--").arg(url).output().map_err(|e| e.to_string())?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = decode(&out.stdout);
     let songs: Vec<Info> = stdout
         .lines()
         .filter_map(|line| {
@@ -68,7 +68,7 @@ pub fn resolve(tools: &Tools, url: &str) -> Result<Vec<Info>, String> {
         })
         .collect();
     if songs.is_empty() {
-        return Err(last_line(&String::from_utf8_lossy(&out.stderr), "Not a valid video link"));
+        return Err(last_line(&decode(&out.stderr), "Not a valid video link"));
     }
     Ok(songs)
 }
@@ -81,7 +81,7 @@ pub fn download(tools: &Tools, info: &Info, mut progress: impl FnMut(f32)) -> Re
         // Constant 192 kbps: car stereos handle CBR best (VBR can skip or show wrong times).
         .args(["-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "192K"])
         .args(["--postprocessor-args", "ExtractAudio:-ar 44100 -id3v2_version 3"])
-        .args(["--embed-metadata", "--no-playlist", "--no-warnings", "--newline", "--no-part"])
+        .args(["--encoding", "utf-8", "--embed-metadata", "--no-playlist", "--no-warnings", "--newline", "--no-part"])
         .arg("--ffmpeg-location")
         .arg(tools.ffmpeg.parent().unwrap_or(Path::new(".")))
         .args([
@@ -99,9 +99,9 @@ pub fn download(tools: &Tools, info: &Info, mut progress: impl FnMut(f32)) -> Re
 
     let mut stderr = child.stderr.take().unwrap();
     let err_thread = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stderr.read_to_string(&mut s);
-        s
+        let mut b = Vec::new();
+        let _ = stderr.read_to_end(&mut b);
+        decode(&b)
     });
     for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
         if let Some(rest) = line.strip_prefix("PCT\t") {
@@ -141,7 +141,7 @@ pub fn to_cd_audio(tools: &Tools, mp3: &Path, raw: &Path, even_volume: bool) -> 
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err(last_line(&String::from_utf8_lossy(&out.stderr), "FFmpeg could not decode the file"));
+        return Err(last_line(&decode(&out.stderr), "FFmpeg could not decode the file"));
     }
     let len = std::fs::metadata(raw).map_err(|e| e.to_string())?.len();
     let sectors = len.div_ceil(2352).max(4 * 75);
@@ -177,7 +177,7 @@ pub fn car_mp3(tools: &Tools, src: &Path, dst: &Path, track: usize, title: &str,
     if out.status.success() {
         Ok(())
     } else {
-        Err(last_line(&String::from_utf8_lossy(&out.stderr), "FFmpeg could not prepare the MP3"))
+        Err(last_line(&decode(&out.stderr), "FFmpeg could not prepare the MP3"))
     }
 }
 

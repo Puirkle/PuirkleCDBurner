@@ -22,6 +22,28 @@ pub fn hidden(program: &Path) -> Command {
     c
 }
 
+/// Text from a tool's output. Tools should send UTF-8, but on Windows set to a
+/// non-English locale (e.g. Thai, code page 874) some send the local code page
+/// instead, which would wipe out Thai song titles. Decode that properly.
+pub fn decode(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+    unsafe {
+        let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+        let n = MultiByteToWideChar(CP_ACP, flags, bytes, None);
+        if n > 0 {
+            let mut wide = vec![0u16; n as usize];
+            let n = MultiByteToWideChar(CP_ACP, flags, bytes, Some(&mut wide));
+            if n > 0 {
+                return String::from_utf16_lossy(&wide[..n as usize]);
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 pub fn tools_dir() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
     PathBuf::from(base).join("PuirkleCDBurner").join("tools")
