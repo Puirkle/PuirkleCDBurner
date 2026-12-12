@@ -1,5 +1,6 @@
-//! Puirkle USB Music: paste YouTube links, sort the songs into named folders,
-//! and copy them to a USB flash drive as car-ready MP3s.
+//! Puirkle USB Music: paste YouTube links and each song is saved straight into
+//! a named folder on the USB flash drive, ready for the car. Folders and songs
+//! already on the drive show up too, and can be moved, reordered or deleted.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[allow(dead_code)]
@@ -14,6 +15,7 @@ mod tools;
 
 mod drives;
 mod library;
+mod usbfs;
 
 use drives::UsbDrive;
 use eframe::egui;
@@ -21,8 +23,10 @@ use i18n::{th, thc, thx, tr, Lang};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use usbfs::{UsbFolder, UsbSong};
 
 const PARALLEL_DOWNLOADS: usize = 3;
 /// MP3 size at 192 kbps CBR, what the car copies are made at.
@@ -37,15 +41,23 @@ fn next_uid() -> u64 {
     NEXT_UID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Two folder names that end up as the same folder on the drive.
+fn same_folder(a: &str, b: &str) -> bool {
+    a.is_empty() && b.is_empty() || !a.is_empty() && !b.is_empty() && download::safe_name(a, 60).to_lowercase() == download::safe_name(b, 60).to_lowercase()
+}
+
 #[derive(Clone, PartialEq)]
 enum Status {
     Resolving,
     Queued,
     Downloading(f32), // < 0 = still looking up the link
+    /// Downloaded to the PC, waiting to be saved to the USB drive.
     Ready,
+    Saving,
     Failed(String),
 }
 
+/// A song that isn't on the USB drive yet.
 #[derive(Clone)]
 struct Song {
     uid: u64,
@@ -57,12 +69,12 @@ struct Song {
     status: Status,
     /// An MP3 the user added from their own files: never deleted by clean up.
     local: bool,
-    folder: u64,
+    folder: String,
 }
 
 impl Song {
     fn busy(&self) -> bool {
-        matches!(self.status, Status::Resolving | Status::Queued | Status::Downloading(_))
+        matches!(self.status, Status::Resolving | Status::Queued | Status::Downloading(_) | Status::Ready | Status::Saving)
     }
 
     /// Size of the car copy on the USB drive.
@@ -75,70 +87,73 @@ impl Song {
     }
 }
 
-#[derive(Clone)]
-struct Folder {
-    id: u64,
-    name: String,
-}
-
-#[derive(Clone, PartialEq)]
-enum Job {
-    Idle,
-    Waiting, // copy requested; waiting for downloads to finish
-    Working(String, f32),
-    Done(String),
-    Failed(String),
+/// Changes to the drive. Only the USB worker thread touches the drive.
+enum Cmd {
+    Move(Vec<PathBuf>, String),
+    Reorder(Vec<PathBuf>),
+    Delete(Vec<PathBuf>),
+    CreateFolder(String),
+    RenameFolder(String, String),
+    DeleteFolder(String),
+    Rescan,
+    Eject,
 }
 
 #[derive(Default)]
 struct Shared {
     songs: Vec<Song>,
-    job: Option<Job>,
     setup_msg: Option<String>,
     setup_err: Option<String>,
     drives: Vec<UsbDrive>,
+    /// The drive songs go to, chosen in the UI.
+    drive: Option<UsbDrive>,
+    /// What's on that drive, and which drive letter the scan is from.
+    usb: Vec<UsbFolder>,
+    usb_letter: Option<String>,
+    /// What the USB worker is doing right now.
+    usb_busy: Option<String>,
+    usb_msg: Option<(bool, String)>, // (ok, message)
 }
 
-#[derive(Clone, Copy)]
-struct CopyOpts {
-    lang: Lang,
-    even_volume: bool,
-    replace: bool,
-    eject: bool,
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Key {
+    File(PathBuf),
+    Pending(u64),
 }
 
-enum FolderAction {
-    Select(u64),
-    Up(u64),
-    Down(u64),
-    StartRename(u64),
-    AskDelete(u64),
+struct Confirm {
+    text: String,
+    cmds: Vec<Cmd>,
+    drop_pending: Vec<u64>,
+    drop_folder: Option<String>,
 }
 
-enum SongAction {
-    Up(u64),
-    Down(u64),
-    Remove(u64),
+enum Act {
+    Select(String),
+    StartRename(String),
+    AskDeleteFolder(String),
+    Up(PathBuf),
+    Down(PathBuf),
+    Move(Vec<Key>, String),
+    Delete(Vec<Key>),
     Retry(u64),
-    Move(Vec<u64>, u64),
 }
 
 struct App {
     shared: Arc<Mutex<Shared>>,
-    cancel: Arc<AtomicBool>,
+    cmds: Sender<Cmd>,
+    even: Arc<AtomicBool>,
     input: String,
-    folders: Vec<Folder>,
-    current: u64,
+    /// Folders made in the app; kept even before they exist on a drive.
+    extra_folders: Vec<String>,
+    current: String,
     new_folder: String,
-    renaming: Option<(u64, String)>,
-    confirm_delete: Option<u64>,
-    selected: HashSet<u64>,
+    renaming: Option<(String, String)>,
+    confirm: Option<Confirm>,
+    selected: HashSet<Key>,
     drive: Option<String>,
     lang: Lang,
     even_volume: bool,
-    replace: bool,
-    eject: bool,
-    job: Job,
     alert: Option<String>,
     was_full: bool,
     logo: egui::TextureHandle,
@@ -166,15 +181,10 @@ impl App {
         let settings = library::Settings::load();
         download::clean_leftovers();
 
-        // Saved folders and songs.
-        let (saved_folders, saved_songs) = library::load();
-        let max_id = saved_folders.iter().map(|f| f.0).chain(saved_songs.iter().map(|s| s.folder)).max().unwrap_or(0);
-        NEXT_UID.store(max_id + 1, Ordering::Relaxed);
-        let mut folders: Vec<Folder> = saved_folders.into_iter().map(|(id, name)| Folder { id, name }).collect();
-        if folders.is_empty() {
-            folders.push(Folder { id: next_uid(), name: tr(settings.lang, "Music").to_string() });
+        let (mut extra_folders, saved_songs) = library::load();
+        if extra_folders.is_empty() {
+            extra_folders.push(tr(settings.lang, "Music").to_string());
         }
-        let first = folders[0].id;
         let songs: Vec<Song> = saved_songs
             .into_iter()
             .map(|s| {
@@ -188,8 +198,7 @@ impl App {
                 } else {
                     Status::Resolving
                 };
-                let folder = if folders.iter().any(|f| f.id == s.folder) { s.folder } else { first };
-                Song { uid: next_uid(), url: s.url, id: s.id, title: s.title, duration: s.duration, file: if have { s.file } else { None }, status, local: s.local, folder }
+                Song { uid: next_uid(), url: s.url, id: s.id, title: s.title, duration: s.duration, file: if have { s.file } else { None }, status, local: s.local, folder: s.folder }
             })
             .collect();
 
@@ -213,23 +222,27 @@ impl App {
                 std::thread::sleep(Duration::from_millis(1500));
             });
         }
+        let even = Arc::new(AtomicBool::new(settings.even_volume));
+        let (tx, rx) = channel();
+        {
+            let (s, ctx, even, lang) = (shared.clone(), cc.egui_ctx.clone(), even.clone(), settings.lang);
+            std::thread::spawn(move || usb_worker(s, rx, ctx, even, lang));
+        }
 
         App {
             shared,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cmds: tx,
+            even,
             input: String::new(),
-            current: first,
-            folders,
+            current: extra_folders[0].clone(),
+            extra_folders,
             new_folder: String::new(),
             renaming: None,
-            confirm_delete: None,
+            confirm: None,
             selected: HashSet::new(),
             drive: None,
             lang: settings.lang,
             even_volume: settings.even_volume,
-            replace: settings.replace,
-            eject: settings.eject,
-            job: Job::Idle,
             alert: None,
             was_full: false,
             logo: {
@@ -247,17 +260,16 @@ impl App {
     }
 
     fn save_settings(&self) {
-        library::Settings { lang: self.lang, even_volume: self.even_volume, replace: self.replace, eject: self.eject }.save();
+        self.even.store(self.even_volume, Ordering::Relaxed);
+        library::Settings { lang: self.lang, even_volume: self.even_volume }.save();
     }
 
-    /// Write the folder/song list to disk when it changed.
     fn save_library(&mut self, songs: &[Song]) {
-        let folders: Vec<(u64, String)> = self.folders.iter().map(|f| (f.id, f.name.clone())).collect();
         let saved: Vec<library::SavedSong> = songs
             .iter()
             .filter(|s| !matches!(s.status, Status::Failed(_)) || s.local)
             .map(|s| library::SavedSong {
-                folder: s.folder,
+                folder: s.folder.clone(),
                 url: s.url.clone(),
                 id: s.id.clone(),
                 title: s.title.clone(),
@@ -266,25 +278,36 @@ impl App {
                 local: s.local,
             })
             .collect();
-        let text = library::serialize(&folders, &saved);
+        let text = library::serialize(&self.extra_folders, &saved);
         if text != self.saved {
             library::save(&text);
             self.saved = text;
         }
     }
 
-    fn folder_name(&self, id: u64) -> String {
-        self.folders.iter().find(|f| f.id == id).map(|f| f.name.clone()).unwrap_or_default()
+    /// Every folder: on the drive, made in the app, or waiting for songs.
+    fn all_folders(&self, usb: &[UsbFolder], songs: &[Song]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let names = usb.iter().map(|f| f.name.clone()).chain(self.extra_folders.iter().cloned()).chain(songs.iter().map(|s| s.folder.clone()));
+        for n in names {
+            if !out.iter().any(|o| same_folder(o, &n)) {
+                out.push(n);
+            }
+        }
+        out.sort_by_key(|n| (!n.is_empty(), n.to_lowercase()));
+        out
     }
 
-    /// A folder name that is valid on the USB drive and not taken yet.
-    fn check_folder_name(&self, name: &str, except: Option<u64>) -> Result<String, &'static str> {
+    fn folder_label(&self, name: &str) -> String {
+        if name.is_empty() { self.t("(main folder of the USB)").into() } else { name.to_string() }
+    }
+
+    fn check_folder_name(&self, name: &str, all: &[String], except: Option<&str>) -> Result<String, &'static str> {
         let name = name.trim();
         if name.is_empty() {
             return Err(self.t("Type a folder name first."));
         }
-        let key = download::safe_name(name, 60).to_lowercase();
-        if self.folders.iter().any(|f| Some(f.id) != except && download::safe_name(&f.name, 60).to_lowercase() == key) {
+        if all.iter().any(|f| except.is_none_or(|e| !same_folder(e, f)) && same_folder(f, name)) {
             return Err(self.t("There's already a folder with that name."));
         }
         Ok(name.to_string())
@@ -302,13 +325,13 @@ impl App {
                 file: None,
                 status: Status::Resolving,
                 local: false,
-                folder: self.current,
+                folder: self.current.clone(),
             });
         }
     }
 
     /// Add audio files from the user's computer (file picker or drag and drop).
-    fn add_files(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, folder: u64, paths: Vec<PathBuf>) {
+    fn add_files(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, folder: String, paths: Vec<PathBuf>) {
         let paths: Vec<PathBuf> = paths.into_iter().filter(|p| download::is_audio_file(p)).collect();
         if paths.is_empty() {
             return;
@@ -318,20 +341,24 @@ impl App {
             let mut sh = shared.lock().unwrap();
             for p in paths {
                 let uid = next_uid();
-                let title = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let title = usbfs::title_of(&p);
                 let guess = std::fs::metadata(&p).map(|m| m.len() as f64 / MP3_BYTES_PER_SEC).ok();
-                sh.songs.push(Song { uid, url: String::new(), id: None, title, duration: guess, file: Some(p.clone()), status: Status::Ready, local: true, folder });
+                // Held as "Downloading" until FFprobe has measured it, then saved to the drive.
+                sh.songs.push(Song { uid, url: String::new(), id: None, title, duration: guess, file: Some(p.clone()), status: Status::Downloading(1.0), local: true, folder: folder.clone() });
                 added.push((uid, p));
             }
         }
         let (shared, ctx) = (shared.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let Ok(tools) = tools::locate() else { return };
+            let tools = tools::locate().ok();
             for (uid, p) in added {
-                let d = download::duration(&tools, &p);
+                let d = tools.as_ref().and_then(|t| download::duration(t, &p));
                 if let Some(s) = shared.lock().unwrap().songs.iter_mut().find(|s| s.uid == uid) {
                     match d {
-                        Some(d) => s.duration = Some(d),
+                        Some(d) => {
+                            s.duration = Some(d);
+                            s.status = Status::Ready;
+                        }
                         None => s.status = Status::Failed("Can't read this file".into()),
                     }
                 }
@@ -341,7 +368,7 @@ impl App {
     }
 
     fn pick_files(&self, ctx: &egui::Context) {
-        let (shared, ctx, folder) = (self.shared.clone(), ctx.clone(), self.current);
+        let (shared, ctx, folder) = (self.shared.clone(), ctx.clone(), self.current.clone());
         std::thread::spawn(move || {
             if let Some(files) = rfd::FileDialog::new().add_filter("Music", download::AUDIO_EXTS).set_title("Add MP3 files").pick_files() {
                 App::add_files(&shared, &ctx, folder, files);
@@ -358,33 +385,8 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
     }
 
-    fn start_copy(&mut self, ctx: &egui::Context, drive: UsbDrive, songs: &[Song]) {
-        // Folders in their order, each with its ready songs in order.
-        let plan: Vec<(Folder, Vec<Song>)> = self
-            .folders
-            .iter()
-            .map(|f| (f.clone(), songs.iter().filter(|s| s.folder == f.id && s.status == Status::Ready).cloned().collect::<Vec<_>>()))
-            .filter(|(_, s)| !s.is_empty())
-            .collect();
-        if plan.is_empty() {
-            self.job = Job::Failed(self.t("No songs are ready to copy.").into());
-            return;
-        }
-        self.job = Job::Working(self.t("Starting…").into(), 0.0);
-        self.cancel.store(false, Ordering::Relaxed);
-        let o = CopyOpts { lang: self.lang, even_volume: self.even_volume, replace: self.replace, eject: self.eject };
-        let (shared, ctx, cancel) = (self.shared.clone(), ctx.clone(), self.cancel.clone());
-        std::thread::spawn(move || {
-            let set = |j: Job| {
-                shared.lock().unwrap().job = Some(j);
-                ctx.request_repaint();
-            };
-            let r = copy_to_usb(&drive, &plan, o, &cancel, &set);
-            set(match r {
-                Ok(msg) => Job::Done(msg),
-                Err(e) => Job::Failed(e),
-            });
-        });
+    fn send(&self, cmd: Cmd) {
+        let _ = self.cmds.send(cmd);
     }
 }
 
@@ -407,88 +409,111 @@ fn start_setup(shared: Arc<Mutex<Shared>>, ctx: egui::Context, lang: Lang) {
     });
 }
 
-/// Copy every folder to the USB drive as car-ready MP3s:
-/// `E:\Folder name\001 - Title.mp3`, 192 kbps CBR, ID3v2.3 + ID3v1 tags.
-fn copy_to_usb(drive: &UsbDrive, plan: &[(Folder, Vec<Song>)], o: CopyOpts, cancel: &AtomicBool, set: &dyn Fn(Job)) -> Result<String, String> {
-    let l = o.lang;
-    let tools = tools::locate()?;
-    let root = drive.root();
-    if !root.is_dir() {
-        return Err(tr(l, "The USB drive is gone. Plug it in again.").into());
-    }
-    let total: usize = plan.iter().map(|(_, s)| s.len()).sum();
-    let need: f64 = plan.iter().flat_map(|(_, s)| s).map(|s| s.usb_bytes(o.even_volume)).sum();
-    let mut freed = 0.0;
-    if o.replace {
-        for (f, _) in plan {
-            freed += mp3s_in(&root.join(download::safe_name(&f.name, 60))).iter().map(|(_, n)| *n as f64).sum::<f64>();
+/// The only thread that writes to the USB drive: saves finished downloads into
+/// their folders, carries out moves/renames/deletes, and re-reads the drive.
+fn usb_worker(shared: Arc<Mutex<Shared>>, rx: Receiver<Cmd>, ctx: egui::Context, even: Arc<AtomicBool>, lang: Lang) {
+    let mut last_letter: Option<String> = None;
+    let mut last_scan = Instant::now();
+    let busy = |m: Option<String>| {
+        shared.lock().unwrap().usb_busy = m;
+        ctx.request_repaint();
+    };
+    let report = |ok: bool, m: String| {
+        shared.lock().unwrap().usb_msg = Some((ok, m));
+        ctx.request_repaint();
+    };
+    loop {
+        let drive = shared.lock().unwrap().drive.clone();
+        let mut rescan = false;
+        let letter = drive.as_ref().map(|d| d.letter.clone());
+        if letter != last_letter {
+            last_letter = letter;
+            if let Some(d) = &drive {
+                usbfs::clean_partials(&d.root());
+            }
+            rescan = true;
+        }
+
+        while let Ok(cmd) = rx.try_recv() {
+            let Some(d) = &drive else { continue };
+            let root = d.root();
+            busy(Some(tr(lang, "Updating the USB drive…").into()));
+            let r = match cmd {
+                Cmd::Move(files, to) => usbfs::move_songs(&files, &root, &to),
+                Cmd::Reorder(files) => usbfs::reorder(&files),
+                Cmd::Delete(files) => usbfs::delete_songs(&files),
+                Cmd::CreateFolder(name) => std::fs::create_dir_all(usbfs::folder_dir(&root, &name)).map_err(|e| e.to_string()),
+                Cmd::RenameFolder(a, b) => usbfs::rename_folder(&root, &a, &b),
+                Cmd::DeleteFolder(name) => usbfs::delete_folder(&root, &name),
+                Cmd::Rescan => Ok(()),
+                Cmd::Eject => {
+                    busy(Some(tr(lang, "Ejecting the USB drive…").into()));
+                    if drives::eject(&d.letter) {
+                        report(true, tr(lang, "The USB drive was ejected. You can unplug it now.").into());
+                    } else {
+                        report(false, tr(lang, "Couldn't eject the USB drive: close any window showing it, then try again.").into());
+                    }
+                    Ok(())
+                }
+            };
+            if let Err(e) = r {
+                report(false, e);
+            }
+            rescan = true;
+        }
+
+        // Save the next downloaded song straight into its folder on the drive.
+        if let (Some(d), Ok(tools)) = (&drive, tools::locate()) {
+            let job = {
+                let mut sh = shared.lock().unwrap();
+                sh.songs.iter_mut().find(|s| s.status == Status::Ready).map(|s| {
+                    s.status = Status::Saving;
+                    s.clone()
+                })
+            };
+            if let Some(song) = job {
+                busy(Some(tr(lang, "Saving to {drive} {folder}: {title}").replace("{drive}", &d.letter).replace("{folder}", &song.folder).replace("{title}", &song.title)));
+                let r = usbfs::save_song(&tools, song.file.as_ref().unwrap(), &d.root(), &song.folder, &song.title, even.load(Ordering::Relaxed));
+                let mut sh = shared.lock().unwrap();
+                match r {
+                    Ok(_) => {
+                        sh.songs.retain(|s| s.uid != song.uid);
+                        if !song.local {
+                            // It's on the stick now; no need to keep the PC copy.
+                            let _ = std::fs::remove_file(song.file.as_ref().unwrap());
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(s) = sh.songs.iter_mut().find(|s| s.uid == song.uid) {
+                            // The drive was pulled out: keep the song and try again on the next drive.
+                            s.status = if d.root().is_dir() { Status::Failed(e) } else { Status::Ready };
+                        }
+                    }
+                }
+                drop(sh);
+                rescan = true;
+            }
+        }
+
+        // Also notice changes made in File Explorer.
+        if rescan || last_scan.elapsed() > Duration::from_secs(8) {
+            let usb = drive.as_ref().map(|d| usbfs::scan(&d.root())).unwrap_or_default();
+            let mut sh = shared.lock().unwrap();
+            if sh.usb != usb || sh.usb_letter != last_letter {
+                sh.usb = usb;
+                sh.usb_letter = last_letter.clone();
+                ctx.request_repaint();
+            }
+            drop(sh);
+            last_scan = Instant::now();
+        }
+        if shared.lock().unwrap().usb_busy.is_some() {
+            busy(None);
+        }
+        if !rescan {
+            std::thread::sleep(Duration::from_millis(300));
         }
     }
-    let free = drives::list().into_iter().find(|d| d.letter == drive.letter).map(|d| d.free).unwrap_or(drive.free) as f64;
-    if need > free + freed {
-        return Err(tr(l, "Not enough space on the USB drive: the songs need {need}, it has {free} free.")
-            .replace("{need}", &fmt_bytes(need))
-            .replace("{free}", &fmt_bytes(free + freed)));
-    }
-
-    let mut done = 0;
-    for (folder, songs) in plan {
-        let dir = root.join(download::safe_name(&folder.name, 60));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        if o.replace {
-            for (p, _) in mp3s_in(&dir) {
-                let _ = std::fs::remove_file(p);
-            }
-        }
-        for (i, s) in songs.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(tr(l, "Stopped. {n} of {total} songs were copied.").replace("{n}", &done.to_string()).replace("{total}", &total.to_string()));
-            }
-            set(Job::Working(
-                tr(l, "Copying {i}/{n}: {folder} / {title}")
-                    .replace("{i}", &(done + 1).to_string())
-                    .replace("{n}", &total.to_string())
-                    .replace("{folder}", &folder.name)
-                    .replace("{title}", &s.title),
-                done as f32 / total as f32,
-            ));
-            // The number keeps the play order in car stereos that sort by name.
-            let dst = dir.join(format!("{:03} - {}.mp3", i + 1, download::safe_name(&s.title, 60)));
-            if let Err(e) = download::car_mp3(&tools, s.file.as_ref().unwrap(), &dst, i + 1, &s.title, o.even_volume) {
-                let _ = std::fs::remove_file(&dst);
-                return Err(format!("{}: {e}", s.title));
-            }
-            // Make sure it's really on the stick, not just in Windows' write cache.
-            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&dst) {
-                let _ = f.sync_all();
-            }
-            done += 1;
-        }
-    }
-
-    let mut msg = tr(l, "Done! {n} songs in {f} folders on {drive}.")
-        .replace("{n}", &total.to_string())
-        .replace("{f}", &plan.len().to_string())
-        .replace("{drive}", &drive.letter);
-    if o.eject {
-        set(Job::Working(tr(l, "Ejecting the USB drive…").into(), 1.0));
-        msg += if drives::eject(&drive.letter) { tr(l, " You can unplug it now.") } else { tr(l, " Couldn't eject it: close any window showing the drive, then use Safely Remove.") };
-    } else {
-        msg += tr(l, " Eject it before unplugging.");
-    }
-    Ok(msg)
-}
-
-/// MP3 files directly in `dir`, with their sizes.
-fn mp3s_in(dir: &std::path::Path) -> Vec<(PathBuf, u64)> {
-    std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("mp3")))
-                .filter_map(|e| e.metadata().ok().filter(|m| m.is_file()).map(|m| (e.path(), m.len())))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 fn download_worker(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
@@ -529,7 +554,7 @@ fn download_worker(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
                 Ok(infos) => {
                     let mut sh = shared.lock().unwrap();
                     if let Some(pos) = sh.songs.iter().position(|s| s.uid == song.uid) {
-                        let folder = sh.songs[pos].folder; // may have been moved meanwhile
+                        let folder = sh.songs[pos].folder.clone(); // may have been moved meanwhile
                         let new: Vec<Song> = infos
                             .into_iter()
                             .map(|info| {
@@ -543,7 +568,7 @@ fn download_worker(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
                                     title: info.title,
                                     duration: info.duration,
                                     local: false,
-                                    folder,
+                                    folder: folder.clone(),
                                 }
                             })
                             .collect();
@@ -567,12 +592,12 @@ fn download_worker(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
 }
 
 /// A "move to folder" menu; returns the folder picked.
-fn move_menu(ui: &mut egui::Ui, folders: &[Folder], l: Lang, label: &str, except: u64) -> Option<u64> {
+fn move_menu(ui: &mut egui::Ui, folders: &[(String, String)], l: Lang, label: &str, except: &str) -> Option<String> {
     let mut picked = None;
     ui.menu_button(th(label), |ui| {
-        for f in folders.iter().filter(|f| f.id != except) {
-            if ui.button(th(format!("📁 {}", f.name))).clicked() {
-                picked = Some(f.id);
+        for (name, shown) in folders.iter().filter(|(n, _)| !same_folder(n, except)) {
+            if ui.button(th(format!("📁 {shown}"))).clicked() {
+                picked = Some(name.clone());
                 ui.close_menu();
             }
         }
@@ -589,53 +614,49 @@ fn fmt_secs(s: f64) -> String {
 }
 
 fn fmt_bytes(b: f64) -> String {
+    let b = b.max(0.0); // an empty sum of f64 is -0.0, shown as "-0 MB"
     if b >= 1e9 { format!("{:.2} GB", b / 1073741824.0) } else { format!("{:.0} MB", b / 1048576.0) }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let (songs, usb, setup_msg, setup_err) = {
+        // Keep a USB drive selected while one is plugged in, and tell the USB worker.
+        let usb_drives = self.shared.lock().unwrap().drives.clone();
+        if !self.drive.as_ref().is_some_and(|d| usb_drives.iter().any(|u| &u.letter == d)) {
+            self.drive = usb_drives.first().map(|d| d.letter.clone());
+            self.selected.clear();
+        }
+        let drive = self.drive.as_ref().and_then(|d| usb_drives.iter().find(|u| &u.letter == d)).cloned();
+        let (songs, usb, setup_msg, setup_err, usb_busy, usb_msg) = {
             let mut sh = self.shared.lock().unwrap();
-            if let Some(j) = sh.job.take() {
-                self.job = j;
-                self.storage.1 = Instant::now() - Duration::from_secs(60);
+            if sh.drive != drive {
+                sh.drive = drive.clone();
             }
-            (sh.songs.clone(), sh.drives.clone(), sh.setup_msg.clone(), sh.setup_err.clone())
+            // Show the drive's contents only once they've been read for this drive.
+            let usb = if sh.usb_letter == self.drive { sh.usb.clone() } else { Vec::new() };
+            (sh.songs.clone(), usb, sh.setup_msg.clone(), sh.setup_err.clone(), sh.usb_busy.clone(), sh.usb_msg.clone())
         };
         if self.storage.1.elapsed() > Duration::from_secs(5) {
             self.storage = (download::music_dir_size(), Instant::now());
         }
         self.save_library(&songs);
-
-        // Keep a USB drive selected while one is plugged in.
-        if !self.drive.as_ref().is_some_and(|d| usb.iter().any(|u| &u.letter == d)) {
-            self.drive = usb.first().map(|d| d.letter.clone());
+        let folders = self.all_folders(&usb, &songs);
+        if !folders.iter().any(|f| same_folder(f, &self.current)) {
+            self.current = folders.first().cloned().unwrap_or_default();
         }
-        let drive = self.drive.as_ref().and_then(|d| usb.iter().find(|u| &u.letter == d)).cloned();
-        let copying = matches!(self.job, Job::Working(..));
-        let busy = songs.iter().any(Song::busy);
 
-        // Space check against the USB drive.
+        // Space check: songs still to save vs free space on the drive.
         let need: f64 = songs.iter().filter(|s| !matches!(s.status, Status::Failed(_))).map(|s| s.usb_bytes(self.even_volume)).sum();
         let full = drive.as_ref().is_some_and(|d| need > d.free as f64);
         if full && !self.was_full {
             let d = drive.as_ref().unwrap();
-            let msg = self
-                .t("The songs need {need}, but the USB drive {drive} only has {free} free.\n\nRemove some songs, or use a bigger USB drive.")
+            let msg = tr(self.lang, "The songs need {need}, but the USB drive {drive} only has {free} free.\n\nRemove some songs, or use a bigger USB drive.")
                 .replace("{need}", &fmt_bytes(need))
                 .replace("{drive}", &d.letter)
                 .replace("{free}", &fmt_bytes(d.free as f64));
             self.notify(ctx, msg);
         }
         self.was_full = full;
-
-        // Auto-copy once downloads are done.
-        if self.job == Job::Waiting && !busy {
-            match drive.clone() {
-                Some(d) => self.start_copy(ctx, d, &songs),
-                None => self.job = Job::Failed(self.t("Plug in a USB flash drive first.").into()),
-            }
-        }
 
         if let Some(msg) = self.alert.clone() {
             let mut close = false;
@@ -650,7 +671,7 @@ impl eframe::App for App {
                 self.alert = None;
             }
         }
-        self.delete_window(ctx, &songs);
+        self.confirm_window(ctx);
 
         egui::TopBottomPanel::top("head").show(ctx, |ui| {
             ui.add_space(6.0);
@@ -658,7 +679,7 @@ impl eframe::App for App {
                 ui.add(egui::Image::new(&self.logo).fit_to_exact_size(egui::vec2(56.0, 56.0)));
                 ui.vertical(|ui| {
                     ui.heading(egui::RichText::new("Puirkle USB Music").size(26.0).strong());
-                    ui.label(th(self.t("Paste YouTube links, sort the songs into folders, copy them to a USB drive for the car.")));
+                    ui.label(th(self.t("Paste YouTube links: each song is saved straight into a folder on your USB drive, ready for the car.")));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                     let other = if self.lang == Lang::En { "🌐 ไทย" } else { "🌐 English" };
@@ -686,16 +707,17 @@ impl eframe::App for App {
 
         egui::TopBottomPanel::bottom("usb").show(ctx, |ui| {
             ui.add_space(8.0);
-            self.usb_panel(ui, ctx, &songs, &usb, drive.as_ref(), need, busy, copying);
+            self.usb_panel(ui, &songs, &usb, &usb_drives, drive.as_ref(), need, usb_busy, usb_msg);
             ui.add_space(8.0);
         });
 
-        egui::SidePanel::left("folders").resizable(false).exact_width(250.0).show(ctx, |ui| {
-            self.folder_panel(ui, &songs, copying);
+        let mut acts: Vec<Act> = Vec::new();
+        egui::SidePanel::left("folders").resizable(false).exact_width(260.0).show(ctx, |ui| {
+            self.folder_panel(ui, &folders, &usb, &songs, &mut acts);
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            let folder = self.folder_name(self.current);
+            let folder = self.folder_label(&self.current);
             ui.horizontal(|ui| {
                 let edit = ui.add(
                     egui::TextEdit::multiline(&mut self.input)
@@ -705,28 +727,31 @@ impl eframe::App for App {
                 );
                 let pasted = edit.changed() && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
                 let enter = edit.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-                if (ui.add_sized([90.0, 40.0], egui::Button::new(th(self.t("➕ Add")))).clicked() || pasted || enter) && self.input.contains("http") {
+                if (ui.add_sized([90.0, 40.0], egui::Button::new(th(tr(self.lang, "➕ Add")))).clicked() || pasted || enter) && self.input.contains("http") {
                     let text = std::mem::take(&mut self.input);
                     self.add_links(&text);
                 }
             });
             ui.horizontal(|ui| {
-                ui.label(thc(self.t("New songs go into 📁 {folder}").replace("{folder}", &folder), GREEN));
+                ui.label(thc(tr(self.lang, "New songs go into 📁 {folder}").replace("{folder}", &folder), GREEN));
                 ui.separator();
-                if ui.button(th(self.t("🎵 Add MP3 files…"))).on_hover_text(th(self.t("Add songs from your computer. You can also drag files onto this window."))).clicked() {
+                if ui.button(th(tr(self.lang, "🎵 Add MP3 files…"))).on_hover_text(th(tr(self.lang, "Add songs from your computer. You can also drag files onto this window."))).clicked() {
                     self.pick_files(ctx);
                 }
-                ui.label(th(self.t("or drag MP3 files here")));
+                ui.label(th(tr(self.lang, "or drag MP3 files here")));
             });
             let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
             if !dropped.is_empty() {
-                App::add_files(&self.shared, ctx, self.current, dropped);
+                App::add_files(&self.shared, ctx, self.current.clone(), dropped);
             }
             ui.add_space(6.0);
-            self.song_list(ui, &songs, copying);
+            let shown: Vec<(String, String)> = folders.iter().map(|f| (f.clone(), self.folder_label(f))).collect();
+            self.song_list(ui, &shown, &usb, &songs, drive.is_some(), &mut acts);
         });
 
-        if busy || copying || setup_msg.is_some() || self.job == Job::Waiting {
+        self.apply(acts, &folders, &usb, &songs);
+
+        if songs.iter().any(Song::busy) || setup_msg.is_some() {
             ctx.request_repaint_after(Duration::from_millis(300));
         } else {
             ctx.request_repaint_after(Duration::from_secs(2));
@@ -735,59 +760,51 @@ impl eframe::App for App {
 }
 
 impl App {
-    fn folder_panel(&mut self, ui: &mut egui::Ui, songs: &[Song], copying: bool) {
+    fn folder_panel(&mut self, ui: &mut egui::Ui, folders: &[String], usb: &[UsbFolder], songs: &[Song], acts: &mut Vec<Act>) {
         let l = self.lang;
         ui.add_space(6.0);
         ui.label(thx(tr(l, "📁 Folders on the USB"), 18.0, egui::Color32::PLACEHOLDER));
-        ui.label(thc(tr(l, "Each folder becomes a folder on the USB drive."), ui.visuals().weak_text_color()));
+        ui.label(thc(tr(l, "Folders already on the drive show up here too."), ui.visuals().weak_text_color()));
         ui.add_space(6.0);
 
-        let mut action: Option<FolderAction> = None;
-        let mut rename_done: Option<(u64, String)> = None;
+        let mut rename_done: Option<(String, String)> = None;
         egui::ScrollArea::vertical().max_height(ui.available_height() - 90.0).auto_shrink([false, true]).show(ui, |ui| {
-            let n = self.folders.len();
-            for (i, f) in self.folders.iter().enumerate() {
-                let in_folder: Vec<&Song> = songs.iter().filter(|s| s.folder == f.id).collect();
-                if let Some((id, text)) = &mut self.renaming {
-                    if *id == f.id {
+            for f in folders {
+                let on_usb = usb.iter().find(|u| same_folder(&u.name, f)).map_or(0, |u| u.songs.len());
+                let waiting = songs.iter().filter(|s| same_folder(&s.folder, f)).count();
+                if let Some((old, text)) = &mut self.renaming {
+                    if same_folder(old, f) {
                         ui.horizontal(|ui| {
-                            let r = ui.add(egui::TextEdit::singleline(text).desired_width(150.0));
+                            let r = ui.add(egui::TextEdit::singleline(text).desired_width(160.0));
                             r.request_focus();
                             if ui.small_button("✔").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                                rename_done = Some((f.id, text.clone()));
+                                rename_done = Some((f.clone(), text.clone()));
                             }
                             if ui.small_button("✖").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                rename_done = Some((f.id, String::new()));
+                                rename_done = Some((f.clone(), String::new()));
                             }
                         });
                         continue;
                     }
                 }
                 ui.horizontal(|ui| {
-                    let label = format!("📁 {}  ({})", f.name, in_folder.len());
-                    let sel = self.current == f.id;
+                    let count = if waiting > 0 { format!("{on_usb} +{waiting}") } else { on_usb.to_string() };
+                    let label = format!("📁 {}  ({count})", self.folder_label(f));
+                    let sel = same_folder(&self.current, f);
                     if ui.add(egui::SelectableLabel::new(sel, th(label))).clicked() {
-                        action = Some(FolderAction::Select(f.id));
+                        acts.push(Act::Select(f.clone()));
                     }
-                    if in_folder.len() > MAX_FILES_PER_FOLDER {
+                    if on_usb + waiting > MAX_FILES_PER_FOLDER {
                         ui.label(thc("⚠", ui.visuals().warn_fg_color)).on_hover_text(th(tr(l, "More than 255 songs: many car stereos stop reading a folder after 255 files. Split it into two folders.")));
                     }
-                    if sel {
+                    if sel && !f.is_empty() {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_enabled_ui(!copying, |ui| {
-                                if ui.small_button("🗑").on_hover_text(th(tr(l, "Delete folder"))).clicked() {
-                                    action = Some(FolderAction::AskDelete(f.id));
-                                }
-                                if ui.small_button("✏").on_hover_text(th(tr(l, "Rename folder"))).clicked() {
-                                    action = Some(FolderAction::StartRename(f.id));
-                                }
-                                if i + 1 < n && ui.small_button("⬇").on_hover_text(th(tr(l, "Move down"))).clicked() {
-                                    action = Some(FolderAction::Down(f.id));
-                                }
-                                if i > 0 && ui.small_button("⬆").on_hover_text(th(tr(l, "Move up"))).clicked() {
-                                    action = Some(FolderAction::Up(f.id));
-                                }
-                            });
+                            if ui.small_button("🗑").on_hover_text(th(tr(l, "Delete folder"))).clicked() {
+                                acts.push(Act::AskDeleteFolder(f.clone()));
+                            }
+                            if ui.small_button("✏").on_hover_text(th(tr(l, "Rename folder"))).clicked() {
+                                acts.push(Act::StartRename(f.clone()));
+                            }
                         });
                     }
                 });
@@ -795,90 +812,60 @@ impl App {
         });
 
         ui.separator();
-        ui.add_enabled_ui(!copying, |ui| {
-            ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.new_folder).hint_text(th(tr(l, "New folder name"))).desired_width(150.0));
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.button(th(tr(l, "➕ Folder"))).clicked() || enter {
-                    match self.check_folder_name(&self.new_folder, None) {
-                        Ok(name) => {
-                            let id = next_uid();
-                            self.folders.push(Folder { id, name });
-                            self.current = id;
-                            self.new_folder.clear();
-                            self.note = None;
-                        }
-                        Err(e) => self.note = Some(e.into()),
-                    }
-                }
-            });
-        });
-        if let Some(note) = &self.note {
-            ui.label(thc(note, ui.visuals().warn_fg_color));
-        }
-
-        if let Some((id, name)) = rename_done {
-            if name.is_empty() {
-                self.renaming = None;
-            } else {
-                match self.check_folder_name(&name, Some(id)) {
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut self.new_folder).hint_text(th(tr(l, "New folder name"))).desired_width(160.0));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button(th(tr(l, "➕ Folder"))).clicked() || enter {
+                match self.check_folder_name(&self.new_folder, folders, None) {
                     Ok(name) => {
-                        if let Some(f) = self.folders.iter_mut().find(|f| f.id == id) {
-                            f.name = name;
-                        }
-                        self.renaming = None;
+                        self.extra_folders.push(name.clone());
+                        self.send(Cmd::CreateFolder(name.clone()));
+                        self.current = name;
+                        self.new_folder.clear();
                         self.note = None;
                     }
                     Err(e) => self.note = Some(e.into()),
                 }
             }
+        });
+        if let Some(note) = &self.note {
+            ui.label(thc(note, ui.visuals().warn_fg_color));
         }
-        match action {
-            Some(FolderAction::Select(id)) => {
-                self.current = id;
-                self.selected.clear();
-            }
-            Some(FolderAction::Up(id)) => {
-                if let Some(i) = self.folders.iter().position(|f| f.id == id).filter(|&i| i > 0) {
-                    self.folders.swap(i, i - 1);
+
+        if let Some((old, new)) = rename_done {
+            if new.is_empty() {
+                self.renaming = None;
+            } else {
+                match self.check_folder_name(&new, folders, Some(&old)) {
+                    Ok(new) => {
+                        self.send(Cmd::RenameFolder(old.clone(), new.clone()));
+                        for f in self.extra_folders.iter_mut().filter(|f| same_folder(f, &old)) {
+                            *f = new.clone();
+                        }
+                        if !self.extra_folders.iter().any(|f| same_folder(f, &new)) {
+                            self.extra_folders.push(new.clone());
+                        }
+                        for s in self.shared.lock().unwrap().songs.iter_mut().filter(|s| same_folder(&s.folder, &old)) {
+                            s.folder = new.clone();
+                        }
+                        if same_folder(&self.current, &old) {
+                            self.current = new;
+                        }
+                        self.renaming = None;
+                        self.note = None;
+                        self.selected.clear();
+                    }
+                    Err(e) => self.note = Some(e.into()),
                 }
             }
-            Some(FolderAction::Down(id)) => {
-                if let Some(i) = self.folders.iter().position(|f| f.id == id).filter(|&i| i + 1 < self.folders.len()) {
-                    self.folders.swap(i, i + 1);
-                }
-            }
-            Some(FolderAction::StartRename(id)) => self.renaming = Some((id, self.folder_name(id))),
-            Some(FolderAction::AskDelete(id)) => {
-                if songs.iter().any(|s| s.folder == id) {
-                    self.confirm_delete = Some(id);
-                } else {
-                    self.delete_folder(id);
-                }
-            }
-            None => {}
         }
     }
 
-    fn delete_folder(&mut self, id: u64) {
-        self.shared.lock().unwrap().songs.retain(|s| s.folder != id);
-        self.folders.retain(|f| f.id != id);
-        if self.folders.is_empty() {
-            self.folders.push(Folder { id: next_uid(), name: self.t("Music").into() });
-        }
-        if self.current == id {
-            self.current = self.folders[0].id;
-        }
-        self.selected.clear();
-    }
-
-    fn delete_window(&mut self, ctx: &egui::Context, songs: &[Song]) {
-        let Some(id) = self.confirm_delete else { return };
-        let n = songs.iter().filter(|s| s.folder == id).count();
+    fn confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(c) = &self.confirm else { return };
         let mut answer = None;
-        egui::Window::new(th(self.t("Delete folder?"))).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.label(th(self.t("Delete 📁 {name} and its {n} songs from the list?").replace("{name}", &self.folder_name(id)).replace("{n}", &n.to_string())));
-            ui.label(thc(self.t("Nothing on the USB drive is deleted."), ui.visuals().weak_text_color()));
+        egui::Window::new(th(self.t("Delete?"))).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label(thx(c.text.clone(), 17.0, egui::Color32::PLACEHOLDER));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button(th(self.t("🗑 Delete"))).clicked() {
@@ -889,58 +876,97 @@ impl App {
                 }
             });
         });
-        if let Some(yes) = answer {
-            if yes {
-                self.delete_folder(id);
+        let Some(yes) = answer else { return };
+        let c = self.confirm.take().unwrap();
+        if yes {
+            for cmd in c.cmds {
+                self.send(cmd);
             }
-            self.confirm_delete = None;
+            self.shared.lock().unwrap().songs.retain(|s| !c.drop_pending.contains(&s.uid));
+            if let Some(f) = c.drop_folder {
+                self.shared.lock().unwrap().songs.retain(|s| !same_folder(&s.folder, &f));
+                self.extra_folders.retain(|e| !same_folder(e, &f));
+                if self.extra_folders.is_empty() {
+                    self.extra_folders.push(self.t("Music").into());
+                }
+            }
+            self.selected.clear();
         }
     }
 
-    fn song_list(&mut self, ui: &mut egui::Ui, songs: &[Song], copying: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn song_list(&mut self, ui: &mut egui::Ui, folders: &[(String, String)], usb: &[UsbFolder], songs: &[Song], has_drive: bool, acts: &mut Vec<Act>) {
         let l = self.lang;
-        let list: Vec<&Song> = songs.iter().filter(|s| s.folder == self.current).collect();
-        self.selected.retain(|u| list.iter().any(|s| s.uid == *u));
-        if list.is_empty() {
+        let on_usb: Vec<UsbSong> = usb.iter().find(|u| same_folder(&u.name, &self.current)).map(|u| u.songs.clone()).unwrap_or_default();
+        let pending: Vec<&Song> = songs.iter().filter(|s| same_folder(&s.folder, &self.current)).collect();
+        let keys: Vec<Key> = on_usb.iter().map(|s| Key::File(s.path.clone())).chain(pending.iter().map(|s| Key::Pending(s.uid))).collect();
+        self.selected.retain(|k| keys.contains(k));
+        if keys.is_empty() {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| ui.label(thx(self.t("This folder is empty. Paste a link above 🎵"), 18.0, ui.visuals().weak_text_color())));
             return;
         }
 
-        let mut action: Option<SongAction> = None;
-        ui.add_enabled_ui(!copying, |ui| {
-            ui.horizontal(|ui| {
-                let mut all = self.selected.len() == list.len();
-                if ui.checkbox(&mut all, th(tr(l, "Select all"))).changed() {
-                    self.selected = if all { list.iter().map(|s| s.uid).collect() } else { HashSet::new() };
+        ui.horizontal(|ui| {
+            let mut all = self.selected.len() == keys.len();
+            if ui.checkbox(&mut all, th(tr(l, "Select all"))).changed() {
+                self.selected = if all { keys.iter().cloned().collect() } else { HashSet::new() };
+            }
+            if !self.selected.is_empty() {
+                ui.label(th(tr(l, "{n} selected").replace("{n}", &self.selected.len().to_string())));
+                if let Some(to) = move_menu(ui, folders, l, tr(l, "📁 Move to ▾"), &self.current) {
+                    acts.push(Act::Move(self.selected.iter().cloned().collect(), to));
                 }
-                if !self.selected.is_empty() {
-                    ui.label(th(tr(l, "{n} selected").replace("{n}", &self.selected.len().to_string())));
-                    if let Some(to) = move_menu(ui, &self.folders, l, tr(l, "📁 Move to ▾"), self.current) {
-                        action = Some(SongAction::Move(self.selected.iter().copied().collect(), to));
-                    }
+                if ui.button(th(tr(l, "🗑 Delete"))).clicked() {
+                    acts.push(Act::Delete(self.selected.iter().cloned().collect()));
                 }
-            });
+            }
         });
         ui.add_space(4.0);
 
+        let check = |sel: &mut HashSet<Key>, ui: &mut egui::Ui, k: Key| {
+            let mut on = sel.contains(&k);
+            if ui.checkbox(&mut on, "").changed() {
+                if on {
+                    sel.insert(k);
+                } else {
+                    sel.remove(&k);
+                }
+            }
+        };
+        let current = self.current.clone();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             egui::Grid::new("songs").striped(true).num_columns(6).spacing([10.0, 6.0]).show(ui, |ui| {
-                for (i, s) in list.iter().enumerate() {
-                    let mut on = self.selected.contains(&s.uid);
-                    if ui.add_enabled(!copying, egui::Checkbox::without_text(&mut on)).changed() {
-                        if on {
-                            self.selected.insert(s.uid);
-                        } else {
-                            self.selected.remove(&s.uid);
-                        }
-                    }
+                // Songs already on the drive, in the order the car plays them.
+                for (i, s) in on_usb.iter().enumerate() {
+                    check(&mut self.selected, ui, Key::File(s.path.clone()));
                     ui.label(format!("{}.", i + 1));
                     let title: String = s.title.chars().take(55).collect();
-                    let r = ui.label(th(title)).on_hover_text(th(&s.title));
-                    if s.local {
-                        r.on_hover_text(th(tr(l, "Your own file")));
-                    }
+                    ui.label(th(title)).on_hover_text(th(s.path.display().to_string()));
+                    ui.label(fmt_bytes(s.size as f64));
+                    ui.label(thc(tr(l, "💾 On USB"), GREEN));
+                    ui.horizontal(|ui| {
+                        if i > 0 && ui.small_button("⬆").on_hover_text(th(tr(l, "Move up"))).clicked() {
+                            acts.push(Act::Up(s.path.clone()));
+                        }
+                        if i + 1 < on_usb.len() && ui.small_button("⬇").on_hover_text(th(tr(l, "Move down"))).clicked() {
+                            acts.push(Act::Down(s.path.clone()));
+                        }
+                        if let Some(to) = move_menu(ui, folders, l, "📁", &current) {
+                            acts.push(Act::Move(vec![Key::File(s.path.clone())], to));
+                        }
+                        if ui.small_button("🗑").on_hover_text(th(tr(l, "Delete from the USB drive"))).clicked() {
+                            acts.push(Act::Delete(vec![Key::File(s.path.clone())]));
+                        }
+                    });
+                    ui.end_row();
+                }
+                // Songs on their way to the drive.
+                for (i, s) in pending.iter().enumerate() {
+                    check(&mut self.selected, ui, Key::Pending(s.uid));
+                    ui.label(format!("{}.", on_usb.len() + i + 1));
+                    let title: String = s.title.chars().take(55).collect();
+                    ui.label(th(title)).on_hover_text(th(&s.title));
                     ui.label(s.duration.map(fmt_secs).unwrap_or_default());
                     match &s.status {
                         Status::Resolving | Status::Queued => {
@@ -955,89 +981,132 @@ impl App {
                         Status::Downloading(p) => {
                             ui.add(egui::ProgressBar::new(*p).desired_width(130.0).show_percentage());
                         }
-                        Status::Ready => {
-                            ui.label(thc(tr(l, "✔ Ready"), GREEN));
+                        Status::Ready if !has_drive => {
+                            ui.label(thc(tr(l, "🔌 Waiting for USB"), ui.visuals().warn_fg_color)).on_hover_text(th(tr(l, "Downloaded. It's saved to the USB drive as soon as you plug one in.")));
+                        }
+                        Status::Ready | Status::Saving => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(th(tr(l, "Saving to USB…")));
+                            });
                         }
                         Status::Failed(e) => {
                             ui.label(thc(tr(l, "✖ Failed"), ui.visuals().error_fg_color)).on_hover_text(e);
                         }
                     }
-                    ui.add_enabled_ui(!copying, |ui| {
-                        ui.horizontal(|ui| {
-                            if ui.small_button("⬆").on_hover_text(th(tr(l, "Move up"))).clicked() {
-                                action = Some(SongAction::Up(s.uid));
+                    ui.horizontal(|ui| {
+                        if let Some(to) = move_menu(ui, folders, l, "📁", &current) {
+                            acts.push(Act::Move(vec![Key::Pending(s.uid)], to));
+                        }
+                        if s.status != Status::Saving && ui.small_button("🗑").on_hover_text(th(tr(l, "Remove"))).clicked() {
+                            acts.push(Act::Delete(vec![Key::Pending(s.uid)]));
+                        }
+                        if let Status::Failed(_) = s.status {
+                            if ui.small_button("↻").on_hover_text(th(tr(l, "Retry"))).clicked() {
+                                acts.push(Act::Retry(s.uid));
                             }
-                            if ui.small_button("⬇").on_hover_text(th(tr(l, "Move down"))).clicked() {
-                                action = Some(SongAction::Down(s.uid));
-                            }
-                            if let Some(to) = move_menu(ui, &self.folders, l, "📁", self.current) {
-                                action = Some(SongAction::Move(vec![s.uid], to));
-                            }
-                            if ui.small_button("🗑").on_hover_text(th(tr(l, "Remove"))).clicked() {
-                                action = Some(SongAction::Remove(s.uid));
-                            }
-                            if let Status::Failed(_) = s.status {
-                                if !s.local && ui.small_button("↻").on_hover_text(th(tr(l, "Retry"))).clicked() {
-                                    action = Some(SongAction::Retry(s.uid));
-                                }
-                            }
-                        });
+                        }
                     });
                     ui.end_row();
                 }
             });
         });
+    }
 
-        let Some(action) = action else { return };
-        let mut sh = self.shared.lock().unwrap();
-        let pos = |sh: &Shared, uid: u64| sh.songs.iter().position(|s| s.uid == uid);
-        match action {
-            SongAction::Up(uid) => {
-                if let Some(i) = pos(&sh, uid) {
-                    // Swap with the previous song in the same folder.
-                    if let Some(j) = (0..i).rev().find(|&j| sh.songs[j].folder == sh.songs[i].folder) {
-                        sh.songs.swap(i, j);
+    /// Carry out what was clicked this frame.
+    fn apply(&mut self, acts: Vec<Act>, folders: &[String], usb: &[UsbFolder], songs: &[Song]) {
+        let files_of = |name: &str| -> Vec<PathBuf> { usb.iter().find(|u| same_folder(&u.name, name)).map(|u| u.songs.iter().map(|s| s.path.clone()).collect()).unwrap_or_default() };
+        // Which Up/Down entries are "up" (the match below moves the path out).
+        let ups: Vec<bool> = acts.iter().filter(|a| matches!(a, Act::Up(_) | Act::Down(_))).map(|a| matches!(a, Act::Up(_))).collect();
+        let mut up_flags = ups.into_iter();
+        for act in acts {
+            match act {
+                Act::Select(f) => {
+                    self.current = f;
+                    self.selected.clear();
+                }
+                Act::StartRename(f) => self.renaming = Some((f.clone(), f)),
+                Act::AskDeleteFolder(f) => {
+                    let n = files_of(&f).len();
+                    let waiting = songs.iter().filter(|s| same_folder(&s.folder, &f)).count();
+                    if n + waiting == 0 {
+                        self.send(Cmd::DeleteFolder(f.clone()));
+                        self.extra_folders.retain(|e| !same_folder(e, &f));
+                        if self.extra_folders.is_empty() && folders.len() <= 1 {
+                            self.extra_folders.push(self.t("Music").into());
+                        }
+                    } else {
+                        self.confirm = Some(Confirm {
+                            text: tr(self.lang, "Delete 📁 {name}?\n\n{n} songs on the USB drive will be deleted. Other files in the folder are kept.")
+                                .replace("{name}", &f)
+                                .replace("{n}", &n.to_string()),
+                            cmds: vec![Cmd::DeleteFolder(f.clone())],
+                            drop_pending: vec![],
+                            drop_folder: Some(f),
+                        });
                     }
                 }
-            }
-            SongAction::Down(uid) => {
-                if let Some(i) = pos(&sh, uid) {
-                    if let Some(j) = (i + 1..sh.songs.len()).find(|&j| sh.songs[j].folder == sh.songs[i].folder) {
-                        sh.songs.swap(i, j);
+                Act::Up(p) | Act::Down(p) => {
+                    let up = up_flags.next().unwrap_or(false);
+                    let mut files = files_of(&self.current);
+                    if let Some(i) = files.iter().position(|f| *f == p) {
+                        let j = if up { i.checked_sub(1) } else { (i + 1 < files.len()).then_some(i + 1) };
+                        if let Some(j) = j {
+                            files.swap(i, j);
+                            self.send(Cmd::Reorder(files));
+                        }
                     }
                 }
-            }
-            SongAction::Remove(uid) => {
-                if let Some(i) = pos(&sh, uid) {
-                    sh.songs.remove(i);
+                Act::Move(keys, to) => {
+                    let files: Vec<PathBuf> = keys.iter().filter_map(|k| if let Key::File(p) = k { Some(p.clone()) } else { None }).collect();
+                    if !files.is_empty() {
+                        self.send(Cmd::Move(files, to.clone()));
+                    }
+                    let mut sh = self.shared.lock().unwrap();
+                    for s in sh.songs.iter_mut().filter(|s| keys.contains(&Key::Pending(s.uid)) && s.status != Status::Saving) {
+                        s.folder = to.clone();
+                    }
+                    self.selected.clear();
                 }
-            }
-            SongAction::Retry(uid) => {
-                if let Some(i) = pos(&sh, uid) {
-                    let s = &mut sh.songs[i];
-                    s.status = if s.id.is_some() { Status::Queued } else { Status::Resolving };
+                Act::Delete(keys) => {
+                    let files: Vec<PathBuf> = keys.iter().filter_map(|k| if let Key::File(p) = k { Some(p.clone()) } else { None }).collect();
+                    let pending: Vec<u64> = keys.iter().filter_map(|k| if let Key::Pending(u) = k { Some(*u) } else { None }).collect();
+                    if files.is_empty() {
+                        self.shared.lock().unwrap().songs.retain(|s| !pending.contains(&s.uid) || s.status == Status::Saving);
+                        self.selected.clear();
+                    } else {
+                        self.confirm = Some(Confirm {
+                            text: tr(self.lang, "Delete {n} songs from the USB drive? This can't be undone.").replace("{n}", &files.len().to_string()),
+                            cmds: vec![Cmd::Delete(files)],
+                            drop_pending: pending,
+                            drop_folder: None,
+                        });
+                    }
                 }
-            }
-            SongAction::Move(uids, to) => {
-                // Moved songs go to the end of the target folder, keeping their order.
-                let (mut moved, rest): (Vec<Song>, Vec<Song>) = sh.songs.drain(..).partition(|s| uids.contains(&s.uid));
-                moved.iter_mut().for_each(|s| s.folder = to);
-                sh.songs = rest;
-                sh.songs.extend(moved);
-                self.selected.clear();
+                Act::Retry(uid) => {
+                    if let Some(s) = self.shared.lock().unwrap().songs.iter_mut().find(|s| s.uid == uid) {
+                        s.status = if s.file.as_ref().is_some_and(|f| f.is_file()) {
+                            Status::Ready
+                        } else if s.id.is_some() {
+                            Status::Queued
+                        } else {
+                            Status::Resolving
+                        };
+                    }
+                }
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn usb_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, songs: &[Song], usb: &[UsbDrive], drive: Option<&UsbDrive>, need: f64, busy: bool, copying: bool) {
+    fn usb_panel(&mut self, ui: &mut egui::Ui, songs: &[Song], usb: &[UsbFolder], drives: &[UsbDrive], drive: Option<&UsbDrive>, need: f64, busy: Option<String>, msg: Option<(bool, String)>) {
         let l = self.lang;
         let warn = ui.visuals().warn_fg_color;
         let error = ui.visuals().error_fg_color;
 
         ui.horizontal(|ui| {
             ui.label(th(tr(l, "USB drive:")));
-            if usb.is_empty() {
+            if drives.is_empty() {
                 ui.label(thc(tr(l, "Plug in a USB flash drive."), warn));
             } else {
                 let name = |d: &UsbDrive| {
@@ -1045,16 +1114,25 @@ impl App {
                     format!("{} {label}  ({}, {} free of {})", d.letter, d.fs, fmt_bytes(d.free as f64), fmt_bytes(d.total as f64))
                 };
                 let current = drive.map(name).unwrap_or_default();
-                ui.add_enabled_ui(!copying, |ui| {
-                    egui::ComboBox::from_id_salt("usb").width(380.0).selected_text(th(current)).show_ui(ui, |ui| {
-                        for d in usb {
-                            ui.selectable_value(&mut self.drive, Some(d.letter.clone()), th(name(d)));
-                        }
-                    });
+                let before = self.drive.clone();
+                egui::ComboBox::from_id_salt("usb").width(380.0).selected_text(th(current)).show_ui(ui, |ui| {
+                    for d in drives {
+                        ui.selectable_value(&mut self.drive, Some(d.letter.clone()), th(name(d)));
+                    }
                 });
+                if before != self.drive {
+                    self.selected.clear();
+                }
                 if let Some(d) = drive {
                     if ui.button(th(tr(l, "📂 Open USB"))).clicked() {
                         let _ = std::process::Command::new("explorer").arg(d.root()).spawn();
+                    }
+                    if ui.button("⟳").on_hover_text(th(tr(l, "Read the USB drive again"))).clicked() {
+                        self.send(Cmd::Rescan);
+                    }
+                    let saving = songs.iter().any(|s| s.status == Status::Saving);
+                    if ui.add_enabled(!saving, egui::Button::new(th(tr(l, "⏏ Eject")))).on_hover_text(th(tr(l, "Safely remove the USB drive"))).clicked() {
+                        self.send(Cmd::Eject);
                     }
                 }
             }
@@ -1066,107 +1144,65 @@ impl App {
             ));
         }
 
-        // Space meter.
-        let n = songs.iter().filter(|s| !matches!(s.status, Status::Failed(_))).count();
-        let folders = self.folders.iter().filter(|f| songs.iter().any(|s| s.folder == f.id)).count();
-        let (ratio, text) = match drive {
-            Some(d) => (
-                (need / d.free.max(1) as f64) as f32,
-                tr(l, "{used} of {free} free space").replace("{used}", &fmt_bytes(need)).replace("{free}", &fmt_bytes(d.free as f64)),
-            ),
-            None => (0.0, fmt_bytes(need)),
-        };
-        let fill = if ratio > 1.0 {
-            error
-        } else if ratio >= 0.9 {
-            warn
-        } else {
-            ui.visuals().selection.bg_fill
-        };
+        // Space on the drive: what's used now, plus what's still to come.
+        let on_usb: usize = usb.iter().map(|f| f.songs.len()).sum();
+        let pending = songs.iter().filter(|s| !matches!(s.status, Status::Failed(_))).count();
         ui.horizontal(|ui| {
-            ui.label(th(tr(l, "{n} songs in {f} folders").replace("{n}", &n.to_string()).replace("{f}", &folders.to_string())));
-            ui.add(egui::ProgressBar::new(ratio.min(1.0)).text(th(text)).fill(fill).desired_width(ui.available_width()));
+            ui.label(th(tr(l, "{n} songs on the USB, {m} on the way").replace("{n}", &on_usb.to_string()).replace("{m}", &pending.to_string())));
+            if let Some(d) = drive {
+                let used = d.total.saturating_sub(d.free) as f64;
+                let ratio = ((used + need) / d.total.max(1) as f64) as f32;
+                let fill = if need > d.free as f64 {
+                    error
+                } else if ratio >= 0.9 {
+                    warn
+                } else {
+                    ui.visuals().selection.bg_fill
+                };
+                let text = tr(l, "{free} free · songs on the way need {need}").replace("{free}", &fmt_bytes(d.free as f64)).replace("{need}", &fmt_bytes(need));
+                ui.add(egui::ProgressBar::new(ratio.min(1.0)).text(th(text)).fill(fill).desired_width(ui.available_width()));
+            }
         });
-        if ratio > 1.0 {
+        if drive.is_some_and(|d| need > d.free as f64) {
             ui.label(thc(tr(l, "⛔ Not enough space on the USB drive. Remove some songs or use a bigger drive."), error));
         }
 
-        let before = (self.even_volume, self.replace, self.eject);
-        ui.add_enabled_ui(!copying, |ui| {
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.even_volume, th(tr(l, "Even volume")))
-                    .on_hover_text(th(tr(l, "Every song plays at the same loudness, so you don't have to touch the volume while driving.")));
-                ui.checkbox(&mut self.replace, th(tr(l, "Replace old songs in these folders")))
-                    .on_hover_text(th(tr(l, "Before copying, deletes the MP3s already in USB folders with the same names, so there are no duplicates. Other files and folders are left alone.")));
-                ui.checkbox(&mut self.eject, th(tr(l, "Eject when done")));
-                ui.separator();
-                if ui.button(th(tr(l, "📂 Open MP3 folder"))).clicked() {
-                    let _ = std::process::Command::new("explorer").arg(download::music_dir()).spawn();
-                }
-                if self.storage.0 > 0
-                    && ui
-                        .add_enabled(!busy, egui::Button::new(th(tr(l, "🗑 Clean up {size}").replace("{size}", &fmt_bytes(self.storage.0 as f64)))))
-                        .on_hover_text(th(tr(l, "Delete the downloaded MP3s from this PC. Songs already on the USB drive stay there.")))
-                        .clicked()
-                {
-                    download::clear_music_dir();
-                    download::clean_leftovers();
-                    for s in self.shared.lock().unwrap().songs.iter_mut() {
-                        if s.status == Status::Ready && !s.local && s.file.as_ref().is_some_and(|f| !f.exists()) {
-                            s.file = None;
-                            s.status = Status::Queued;
-                        }
-                    }
-                    self.storage = (download::music_dir_size(), Instant::now());
-                }
-            });
+        let before = self.even_volume;
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.even_volume, th(tr(l, "Even volume"))).on_hover_text(th(tr(l, "Every song plays at the same loudness, so you don't have to touch the volume while driving.")));
+            ui.separator();
+            if ui.button(th(tr(l, "📂 Open MP3 folder"))).clicked() {
+                let _ = std::process::Command::new("explorer").arg(download::music_dir()).spawn();
+            }
+            let any_busy = songs.iter().any(Song::busy);
+            if self.storage.0 > 0
+                && ui
+                    .add_enabled(!any_busy, egui::Button::new(th(tr(l, "🗑 Clean up {size}").replace("{size}", &fmt_bytes(self.storage.0 as f64)))))
+                    .on_hover_text(th(tr(l, "Delete the downloaded MP3s from this PC. Songs already on the USB drive stay there.")))
+                    .clicked()
+            {
+                download::clear_music_dir();
+                download::clean_leftovers();
+                self.storage = (download::music_dir_size(), Instant::now());
+            }
         });
-        if before != (self.even_volume, self.replace, self.eject) {
+        if before != self.even_volume {
             self.save_settings();
         }
-        ui.add_space(6.0);
 
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let ready = songs.iter().filter(|s| s.status == Status::Ready).count();
-            let can = !copying && drive.is_some() && ready > 0 && ratio <= 1.0;
-            let mut text = tr(l, "💾 Copy {n} songs to USB").replace("{n}", &n.to_string());
-            if busy {
-                text += tr(l, " (after downloads)");
-            }
-            let btn = egui::Button::new(thx(text, 20.0, egui::Color32::WHITE)).fill(egui::Color32::from_rgb(37, 99, 175)).min_size(egui::vec2(280.0, 44.0));
-            if self.job == Job::Waiting {
-                if ui.add_sized([280.0, 44.0], egui::Button::new(th(tr(l, "✖ Cancel auto-copy")))).clicked() {
-                    self.job = Job::Idle;
-                }
-            } else if copying {
-                if ui.add_sized([280.0, 44.0], egui::Button::new(th(tr(l, "■ Stop copying")))).clicked() {
-                    self.cancel.store(true, Ordering::Relaxed);
-                }
-            } else if ui.add_enabled(can || (busy && drive.is_some() && ratio <= 1.0), btn).clicked() {
-                if busy {
-                    self.job = Job::Waiting;
-                } else if let Some(d) = drive.cloned() {
-                    self.start_copy(ctx, d, songs);
-                }
-            }
-            match self.job.clone() {
-                Job::Idle => {}
-                Job::Waiting => {
-                    ui.spinner();
-                    ui.label(th(tr(l, "Waiting for downloads, then copying automatically…")));
-                }
-                Job::Working(m, p) => {
-                    ui.vertical(|ui| {
-                        ui.label(th(m));
-                        ui.add(egui::ProgressBar::new(p).show_percentage().desired_width(ui.available_width()));
-                    });
-                }
-                Job::Done(m) => {
-                    ui.label(thc(m, GREEN));
-                }
-                Job::Failed(m) => {
-                    ui.label(thc(format!("{}: {m}", tr(l, "Copy failed")), error));
-                }
+            if let Some(b) = busy {
+                ui.spinner();
+                ui.label(th(b));
+            } else if let Some((ok, m)) = msg {
+                ui.label(thc(m, if ok { GREEN } else { error }));
+            } else if drive.is_none() && pending > 0 {
+                ui.label(thc(tr(l, "🔌 Plug in a USB drive: {n} songs will be saved to it automatically.").replace("{n}", &pending.to_string()), warn));
+            } else if drive.is_some() && pending == 0 && on_usb > 0 {
+                ui.label(thc(tr(l, "✔ All songs are on the USB drive. Press ⏏ Eject before unplugging it."), GREEN));
+            } else if drive.is_some() {
+                ui.label(th(tr(l, "Songs are saved to the USB drive automatically as they finish downloading.")));
             }
         });
     }
@@ -1176,7 +1212,7 @@ fn main() -> eframe::Result {
     let (rgba, w, h) = decode_icon();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1000.0, 600.0])
+            .with_inner_size([1000.0, 560.0])
             .with_min_inner_size([800.0, 460.0])
             .with_title("Puirkle USB Music")
             .with_icon(egui::IconData { rgba, width: w, height: h }),
@@ -1199,24 +1235,37 @@ mod tests {
             file: local_file.map(PathBuf::from),
             status: Status::Ready,
             local: local_file.is_some(),
-            folder: 1,
+            folder: "Rock".into(),
         }
     }
 
     #[test]
     fn usb_size_is_192k_when_reencoding() {
-        let s = song(200.0, None);
-        assert_eq!(s.usb_bytes(true), 200.0 * MP3_BYTES_PER_SEC + 4096.0);
+        assert_eq!(song(200.0, None).usb_bytes(true), 200.0 * MP3_BYTES_PER_SEC + 4096.0);
     }
 
-    /// Copies real files through FFmpeg into a temp folder standing in for the USB drive.
     #[test]
-    fn copy_makes_numbered_car_mp3s_in_named_folders() {
+    fn non_mp3_files_count_as_reencoded() {
+        assert_eq!(song(100.0, Some(r"C:\nope\song.flac")).usb_bytes(false), 100.0 * MP3_BYTES_PER_SEC + 4096.0);
+    }
+
+    #[test]
+    fn folder_names_match_like_the_drive_does() {
+        assert!(same_folder("Rock", "rock"));
+        assert!(same_folder("A:B", "A_B"));
+        assert!(!same_folder("", "Rock"));
+        assert!(same_folder("", ""));
+    }
+
+    /// Saves real files through FFmpeg into a temp folder standing in for the USB drive.
+    #[test]
+    fn save_song_adds_numbered_car_mp3s_after_existing_songs() {
         let Ok(tools) = tools::locate() else { return }; // tools not set up on this PC
-        let base = std::env::temp_dir().join(format!("puirkle-usb-copytest-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("puirkle-usb-savetest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let usb_root = base.join("usb");
-        std::fs::create_dir_all(&usb_root).unwrap();
+        let root = base.join("usb");
+        std::fs::create_dir_all(root.join("Rock")).unwrap();
+        std::fs::write(root.join("Rock").join("004 - Old song.mp3"), b"old").unwrap();
         let src = base.join("tone.mp3");
         let ok = tools::hidden(&tools.ffmpeg)
             .args(["-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-b:a", "128k"])
@@ -1226,32 +1275,13 @@ mod tests {
             .success();
         assert!(ok, "ffmpeg could not make the test tone");
 
-        // An old file that "replace" must remove, and an unrelated one it must keep.
-        let rock = usb_root.join("Rock");
-        std::fs::create_dir_all(&rock).unwrap();
-        std::fs::write(rock.join("old.mp3"), b"x").unwrap();
-        std::fs::write(rock.join("notes.txt"), b"keep").unwrap();
-
-        let mk = |title: &str| Song { title: title.into(), file: Some(src.clone()), ..song(2.0, None) };
-        let plan = vec![
-            (Folder { id: 1, name: "Rock".into() }, vec![mk("First"), mk("Second: part/2")]),
-            (Folder { id: 2, name: "เพลงไทย".into() }, vec![mk("แม่")]),
-        ];
-        let drive = UsbDrive { letter: usb_root.to_string_lossy().into_owned(), label: String::new(), fs: "FAT32".into(), free: 1 << 30, total: 1 << 30 };
-        let o = CopyOpts { lang: Lang::En, even_volume: true, replace: true, eject: false };
-        let msg = copy_to_usb(&drive, &plan, o, &AtomicBool::new(false), &|_| {}).unwrap();
-        assert!(msg.starts_with("Done! 3 songs in 2 folders"), "{msg}");
-
-        let mut names: Vec<String> = std::fs::read_dir(&rock).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        names.sort();
-        assert_eq!(names, ["001 - First.mp3", "002 - Second_ part_2.mp3", "notes.txt"]);
-        assert!(usb_root.join("เพลงไทย").join("001 - แม่.mp3").metadata().unwrap().len() > 10_000);
+        let a = usbfs::save_song(&tools, &src, &root, "Rock", "New: song", true).unwrap();
+        assert_eq!(a.file_name().unwrap().to_string_lossy(), "005 - New_ song.mp3");
+        let b = usbfs::save_song(&tools, &src, &root, "เพลงไทย", "แม่", false).unwrap();
+        assert_eq!(b, root.join("เพลงไทย").join("001 - แม่.mp3"));
+        assert!(b.metadata().unwrap().len() > 10_000);
+        let names: Vec<String> = usbfs::scan(&root).iter().map(|f| f.name.clone()).collect();
+        assert_eq!(names, ["Rock", "เพลงไทย"]);
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn non_mp3_files_count_as_reencoded() {
-        let s = song(100.0, Some(r"C:\nope\song.flac"));
-        assert_eq!(s.usb_bytes(false), 100.0 * MP3_BYTES_PER_SEC + 4096.0);
     }
 }

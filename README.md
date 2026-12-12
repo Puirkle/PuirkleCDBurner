@@ -64,17 +64,19 @@ Only download music you have the right to copy.
 
 ## 💾 Puirkle USB Music (second app)
 
-The same idea for a USB flash drive instead of a disc (`usb\`).
+The same idea for a USB flash drive instead of a disc (`usb\`). Songs go **straight onto the drive**.
 
-1. Make folders on the left (**➕ Folder**), for example *Rock*, *ลูกทุ่ง*, *Chill*. Rename ✏, reorder ⬆⬇ or delete 🗑 them.
-2. Pick a folder and paste YouTube links (or **🎵 Add MP3 files…** / drag files in). New songs go into the folder you picked.
-3. Move songs between folders with the **📁** button on each row, or tick several and use **📁 Move to ▾**.
-4. Plug in the USB drive and press **💾 Copy to USB**. If songs are still downloading it waits and copies when they're done.
+1. Plug in the USB drive. Folders that already have music on it show up on the left, with their songs.
+2. Make new folders with **➕ Folder** (for example *Rock*, *ลูกทุ่ง*). Rename ✏ or delete 🗑 them.
+3. Pick a folder and paste YouTube links (or **🎵 Add MP3 files…** / drag files in). Each song is saved into that folder
+   on the drive as soon as it finishes downloading, and the copy on the PC is deleted.
+4. Move songs to another folder with **📁** (or tick several and use **📁 Move to ▾**), reorder them with ⬆⬇, or delete them.
+5. Press **⏏ Eject** before unplugging.
 
-On the drive you get `E:\Rock\001 - Song.mp3`, `002 - …` in your order: 192 kbps CBR MP3 with ID3v2.3 tags, even volume if ticked.
-**Replace old songs in these folders** clears the MP3s in same-named folders first so nothing is doubled; other files are left alone.
+Songs are saved as `E:\Rock\001 - Song.mp3`, `002 - …`: 192 kbps CBR MP3 with ID3v2.3 tags, even volume if ticked.
+Reordering renumbers the folder's files so the car plays them in that order. Files that aren't music are never touched.
+If no drive is plugged in, songs still download and are saved to the next drive you plug in.
 The app warns when the songs won't fit, when the drive isn't FAT32 (many car stereos need FAT32), and when a folder has more than 255 songs.
-Folders and songs are remembered between runs (`%LOCALAPPDATA%\PuirkleUSBMusic`). MP3s download to `Music\PuirkleUSBMusic`.
 
 ## Installer
 

@@ -14,13 +14,11 @@ pub fn data_dir() -> PathBuf {
 pub struct Settings {
     pub lang: Lang,
     pub even_volume: bool,
-    pub replace: bool,
-    pub eject: bool,
 }
 
 impl Settings {
     pub fn load() -> Self {
-        let mut s = Settings { lang: system_lang(), even_volume: true, replace: true, eject: false };
+        let mut s = Settings { lang: system_lang(), even_volume: true };
         if let Ok(text) = std::fs::read_to_string(data_dir().join("settings.txt")) {
             for line in text.lines() {
                 let Some((k, v)) = line.split_once('=') else { continue };
@@ -28,8 +26,6 @@ impl Settings {
                 match k.trim() {
                     "lang" => s.lang = if v.trim() == "th" { Lang::Th } else { Lang::En },
                     "even_volume" => s.even_volume = on,
-                    "replace" => s.replace = on,
-                    "eject" => s.eject = on,
                     _ => {}
                 }
             }
@@ -39,20 +35,14 @@ impl Settings {
 
     pub fn save(&self) {
         let b = |v: bool| if v { "1" } else { "0" };
-        let text = format!(
-            "lang={}\neven_volume={}\nreplace={}\neject={}\n",
-            if self.lang == Lang::Th { "th" } else { "en" },
-            b(self.even_volume),
-            b(self.replace),
-            b(self.eject)
-        );
+        let text = format!("lang={}\neven_volume={}\n", if self.lang == Lang::Th { "th" } else { "en" }, b(self.even_volume));
         let _ = std::fs::write(data_dir().join("settings.txt"), text);
     }
 }
 
-/// One saved song: folder id, link, YouTube id, title, length, MP3 path, own file?
+/// A song not on the USB drive yet: folder name, link, YouTube id, title, length, MP3 path, own file?
 pub struct SavedSong {
-    pub folder: u64,
+    pub folder: String,
     pub url: String,
     pub id: Option<String>,
     pub title: String,
@@ -65,15 +55,16 @@ fn clean(s: &str) -> String {
     s.replace(['\t', '\r', '\n'], " ")
 }
 
-pub fn serialize(folders: &[(u64, String)], songs: &[SavedSong]) -> String {
+/// `folders`: folder names made in the app (they may not exist on a drive yet).
+pub fn serialize(folders: &[String], songs: &[SavedSong]) -> String {
     let mut out = String::new();
-    for (id, name) in folders {
-        out += &format!("F\t{id}\t{}\n", clean(name));
+    for name in folders {
+        out += &format!("F\t{}\n", clean(name));
     }
     for s in songs {
         out += &format!(
             "S\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            s.folder,
+            clean(&s.folder),
             clean(&s.url),
             s.id.as_deref().unwrap_or(""),
             clean(&s.title),
@@ -93,21 +84,16 @@ pub fn save(text: &str) {
     }
 }
 
-pub fn load() -> (Vec<(u64, String)>, Vec<SavedSong>) {
+pub fn load() -> (Vec<String>, Vec<SavedSong>) {
     let (mut folders, mut songs) = (Vec::new(), Vec::new());
     let Ok(text) = std::fs::read_to_string(data_dir().join("library.tsv")) else { return (folders, songs) };
     for line in text.lines() {
         let p: Vec<&str> = line.split('\t').collect();
         match p.as_slice() {
-            ["F", id, name] => {
-                if let Ok(id) = id.parse() {
-                    folders.push((id, name.to_string()));
-                }
-            }
+            ["F", name] => folders.push(name.to_string()),
             ["S", folder, url, id, title, dur, file, local] => {
-                let Ok(folder) = folder.parse() else { continue };
                 songs.push(SavedSong {
-                    folder,
+                    folder: folder.to_string(),
                     url: url.to_string(),
                     id: (!id.is_empty()).then(|| id.to_string()),
                     title: title.to_string(),
@@ -128,9 +114,9 @@ mod tests {
 
     #[test]
     fn round_trip_keeps_thai_and_strips_tabs() {
-        let folders = vec![(1, "เพลงไทย".to_string()), (2, "Rock\tHits".to_string())];
+        let folders = vec!["เพลงไทย".to_string(), "Rock\tHits".to_string()];
         let songs = vec![SavedSong {
-            folder: 1,
+            folder: "เพลงไทย".into(),
             url: "https://youtu.be/x".into(),
             id: Some("abc".into()),
             title: "แม่ - Bodyslam".into(),
@@ -140,7 +126,7 @@ mod tests {
         }];
         let text = serialize(&folders, &songs);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[1], "F\t2\tRock Hits");
+        assert_eq!(lines[1], "F\tRock Hits");
         assert!(lines[2].contains("แม่ - Bodyslam"));
         assert_eq!(lines[2].split('\t').count(), 8);
     }
