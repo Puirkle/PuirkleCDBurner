@@ -82,13 +82,23 @@ pub fn resolve(tools: &Tools, url: &str) -> Result<Vec<Info>, String> {
 }
 
 /// Download one song as MP3. `progress` gets 0.0..=1.0.
-pub fn download(tools: &Tools, info: &Info, mut progress: impl FnMut(f32)) -> Result<PathBuf, String> {
+pub fn download(tools: &Tools, info: &Info, progress: impl FnMut(f32)) -> Result<PathBuf, String> {
     let target = mp3_path(info);
+    download_to(tools, &info.id, &target, &["ExtractAudio:-ar 44100 -id3v2_version 3".to_string()], progress)?;
+    Ok(target)
+}
+
+/// Download a YouTube video's audio as a 192 kbps MP3 at exactly `target`.
+/// `pp_args` are extra `--postprocessor-args` values (FFmpeg options per step).
+pub fn download_to(tools: &Tools, id: &str, target: &Path, pp_args: &[String], mut progress: impl FnMut(f32)) -> Result<(), String> {
     let template = target.with_extension("%(ext)s").to_string_lossy().replace('%', "%%").replace("%%(ext)s", "%(ext)s");
-    let mut child = hidden(&tools.ytdlp)
-        // Constant 192 kbps: car stereos handle CBR best (VBR can skip or show wrong times).
-        .args(["-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "192K"])
-        .args(["--postprocessor-args", "ExtractAudio:-ar 44100 -id3v2_version 3"])
+    let mut cmd = hidden(&tools.ytdlp);
+    // Constant 192 kbps: car stereos handle CBR best (VBR can skip or show wrong times).
+    cmd.args(["-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "192K"]);
+    for a in pp_args {
+        cmd.arg("--postprocessor-args").arg(a);
+    }
+    let mut child = cmd
         .args(["--encoding", "utf-8", "--embed-metadata", "--no-playlist", "--no-warnings", "--newline", "--no-part"])
         .arg("--ffmpeg-location")
         .arg(tools.ffmpeg.parent().unwrap_or(Path::new(".")))
@@ -99,7 +109,7 @@ pub fn download(tools: &Tools, info: &Info, mut progress: impl FnMut(f32)) -> Re
         .arg("-o")
         .arg(&template)
         .arg("--")
-        .arg(format!("https://www.youtube.com/watch?v={}", info.id))
+        .arg(format!("https://www.youtube.com/watch?v={id}"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -126,14 +136,14 @@ pub fn download(tools: &Tools, info: &Info, mut progress: impl FnMut(f32)) -> Re
     let status = child.wait().map_err(|e| e.to_string())?;
     let err = err_thread.join().unwrap_or_default();
     if status.success() && target.is_file() {
-        Ok(target)
+        Ok(())
     } else {
         Err(last_line(&err, "Download failed"))
     }
 }
 
 /// Loudness normalisation so every song plays at the same volume in the car.
-const EVEN_VOLUME: &str = "loudnorm=I=-14:TP=-1.5:LRA=11";
+pub const EVEN_VOLUME: &str = "loudnorm=I=-14:TP=-1.5:LRA=11";
 
 /// Decode an MP3 to raw CD audio (44.1 kHz, 16-bit, stereo), padded to whole
 /// 2352-byte sectors and at least 4 seconds, which is what IMAPI2 wants.

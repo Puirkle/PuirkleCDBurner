@@ -1,5 +1,5 @@
 //! What's on the flash drive: read its music folders, and change them
-//! (save a song, move, reorder, rename, delete). Only this module writes to the drive.
+//! (download or save a song, reorder, rename, delete). Only this module writes to the drive.
 
 use crate::download;
 use crate::tools::Tools;
@@ -100,12 +100,63 @@ pub fn folder_dir(root: &Path, name: &str) -> PathBuf {
     if name.is_empty() { root.to_path_buf() } else { root.join(download::safe_name(name, 60)) }
 }
 
-fn next_number(dir: &Path) -> u32 {
+pub fn next_number(dir: &Path) -> u32 {
     songs_in(dir).iter().filter_map(|s| number_of(&s.path)).max().unwrap_or(0).max(songs_in(dir).len() as u32) + 1
 }
 
 fn numbered(dir: &Path, n: u32, title: &str, ext: &str) -> PathBuf {
     dir.join(format!("{n:03} - {}.{ext}", download::safe_name(title, 60)))
+}
+
+/// Give a finished file its numbered name. If another song took that number
+/// meanwhile, use the next free one instead of overwriting it.
+fn finish(tmp: &Path, dir: &Path, mut n: u32, title: &str, ext: &str) -> Result<PathBuf, String> {
+    let mut dst = numbered(dir, n, title, ext);
+    while dst.exists() {
+        n += 1;
+        dst = numbered(dir, n, title, ext);
+    }
+    std::fs::rename(tmp, &dst).map_err(|e| {
+        let _ = std::fs::remove_file(tmp);
+        e.to_string()
+    })?;
+    Ok(dst)
+}
+
+/// Download a YouTube song straight into its folder on the drive, already car-ready:
+/// 192 kbps CBR, 44.1 kHz, ID3v2.3 + ID3v1 tags with the track number, even volume if asked.
+/// Nothing is kept on the PC.
+#[allow(clippy::too_many_arguments)]
+pub fn download_song(tools: &Tools, id: &str, title: &str, root: &Path, folder: &str, n: u32, even_volume: bool, progress: impl FnMut(f32)) -> Result<PathBuf, String> {
+    let dir = folder_dir(root, folder);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let tmp = dir.join(format!("~puirkle-dl-{n}-{}.mp3", rand_suffix()));
+    let mut extract = "ExtractAudio:-ar 44100 -ac 2".to_string();
+    if even_volume {
+        extract += &format!(" -af {}", download::EVEN_VOLUME);
+    }
+    let meta = format!("Metadata:-id3v2_version 3 -write_id3v1 1 -metadata track={n}");
+    let r = download::download_to(tools, id, &tmp, &[extract, meta], progress);
+    if let Err(e) = r {
+        remove_leftovers(&tmp);
+        return Err(e);
+    }
+    flush(&tmp);
+    finish(&tmp, &dir, n, title, "mp3")
+}
+
+/// The temp file and anything yt-dlp left next to it (the unconverted download).
+fn remove_leftovers(tmp: &Path) {
+    let stem = tmp.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    if let Some(dir) = tmp.parent() {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().starts_with(&stem) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
 }
 
 /// Push the file's bytes out of Windows' write cache onto the stick.
@@ -123,15 +174,10 @@ pub fn save_song(tools: &Tools, src: &Path, root: &Path, folder: &str, title: &s
     let tmp = std::env::temp_dir().join(format!("puirkle-usb-{}-{}.mp3", std::process::id(), rand_suffix()));
     let n = next_number(&dir);
     let r = download::car_mp3(tools, src, &tmp, n as usize, title, even_volume).and_then(|_| {
-        let dst = numbered(&dir, n, title, "mp3");
-        let part = dir.join(format!("~puirkle-{n}.part"));
+        let part = dir.join(format!("~puirkle-{n}-{}.part", rand_suffix()));
         std::fs::copy(&tmp, &part).map_err(|e| e.to_string())?;
         flush(&part);
-        std::fs::rename(&part, &dst).map_err(|e| {
-            let _ = std::fs::remove_file(&part);
-            e.to_string()
-        })?;
-        Ok(dst)
+        finish(&part, &dir, n, title, "mp3")
     });
     let _ = std::fs::remove_file(&tmp);
     r
@@ -139,21 +185,6 @@ pub fn save_song(tools: &Tools, src: &Path, root: &Path, folder: &str, title: &s
 
 fn rand_suffix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
-}
-
-/// Move songs into another folder on the same drive; they go to its end, in the given order.
-pub fn move_songs(files: &[PathBuf], root: &Path, to: &str) -> Result<(), String> {
-    let dir = folder_dir(root, to);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    for f in files {
-        if f.parent() == Some(dir.as_path()) {
-            continue;
-        }
-        let ext = f.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "mp3".into());
-        let dst = numbered(&dir, next_number(&dir), &title_of(f), &ext);
-        std::fs::rename(f, &dst).map_err(|e| format!("{}: {e}", f.display()))?;
-    }
-    Ok(())
 }
 
 /// Renumber a folder's songs 001, 002… in the given order.
@@ -200,7 +231,8 @@ pub fn delete_folder(root: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Leftovers from a save that was interrupted (stick pulled out, app closed).
+/// Leftovers from a download or save that was interrupted (stick pulled out, app closed).
+/// Only call this when no download is running on the drive.
 pub fn clean_partials(root: &Path) {
     let mut dirs = vec![root.to_path_buf()];
     if let Ok(rd) = std::fs::read_dir(root) {
@@ -210,7 +242,7 @@ pub fn clean_partials(root: &Path) {
         if let Ok(rd) = std::fs::read_dir(&d) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().to_string();
-                if n.starts_with("~puirkle-") && (n.ends_with(".part") || n.ends_with(".tmp")) {
+                if n.starts_with("~puirkle-") {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -258,14 +290,13 @@ mod tests {
     }
 
     #[test]
-    fn move_and_reorder_rename_files_in_place() {
+    fn delete_and_reorder_rename_files_in_place() {
         let root = tempdir("move");
         std::fs::create_dir_all(root.join("Rock")).unwrap();
         for n in ["001 - A.mp3", "002 - B.mp3", "003 - C.mp3"] {
             std::fs::write(root.join("Rock").join(n), n).unwrap();
         }
-        move_songs(&[root.join("Rock").join("002 - B.mp3")], &root, "Chill").unwrap();
-        assert!(root.join("Chill").join("001 - B.mp3").is_file());
+        delete_songs(&[root.join("Rock").join("002 - B.mp3")]).unwrap();
 
         let rock = scan(&root).into_iter().find(|f| f.name == "Rock").unwrap();
         let mut order: Vec<PathBuf> = rock.songs.iter().map(|s| s.path.clone()).collect();

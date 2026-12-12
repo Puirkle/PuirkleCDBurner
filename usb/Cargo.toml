@@ -1,6 +1,6 @@
 [package]
 name = "puirkle-usb-music"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Paste YouTube links, sort songs into folders, copy car-ready MP3s to a USB flash drive"
 

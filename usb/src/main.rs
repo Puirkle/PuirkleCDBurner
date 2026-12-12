@@ -28,7 +28,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use usbfs::{UsbFolder, UsbSong};
 
-const PARALLEL_DOWNLOADS: usize = 3;
+/// Downloads write straight to the flash drive, which is slow with many at once.
+const PARALLEL_DOWNLOADS: usize = 2;
 /// MP3 size at 192 kbps CBR, what the car copies are made at.
 const MP3_BYTES_PER_SEC: f64 = 24_000.0;
 /// Many car stereos stop reading a folder after 255 files.
@@ -51,7 +52,7 @@ enum Status {
     Resolving,
     Queued,
     Downloading(f32), // < 0 = still looking up the link
-    /// Downloaded to the PC, waiting to be saved to the USB drive.
+    /// One of the user's own files (or an old download on the PC), waiting to be saved to the USB drive.
     Ready,
     Saving,
     Failed(String),
@@ -89,7 +90,6 @@ impl Song {
 
 /// Changes to the drive. Only the USB worker thread touches the drive.
 enum Cmd {
-    Move(Vec<PathBuf>, String),
     Reorder(Vec<PathBuf>),
     Delete(Vec<PathBuf>),
     CreateFolder(String),
@@ -113,6 +113,8 @@ struct Shared {
     /// What the USB worker is doing right now.
     usb_busy: Option<String>,
     usb_msg: Option<(bool, String)>, // (ok, message)
+    /// Last track number handed out per drive folder, so parallel downloads don't share one.
+    reserved: std::collections::HashMap<PathBuf, u32>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -134,7 +136,6 @@ enum Act {
     AskDeleteFolder(String),
     Up(PathBuf),
     Down(PathBuf),
-    Move(Vec<Key>, String),
     Delete(Vec<Key>),
     Retry(u64),
 }
@@ -157,7 +158,6 @@ struct App {
     alert: Option<String>,
     was_full: bool,
     logo: egui::TextureHandle,
-    storage: (u64, Instant),
     note: Option<String>,
     saved: String,
 }
@@ -203,9 +203,11 @@ impl App {
             .collect();
 
         let shared = Arc::new(Mutex::new(Shared { songs, ..Default::default() }));
+        let even = Arc::new(AtomicBool::new(settings.even_volume));
+        let (tx, rx) = channel();
         for _ in 0..PARALLEL_DOWNLOADS {
-            let (s, ctx) = (shared.clone(), cc.egui_ctx.clone());
-            std::thread::spawn(move || download_worker(s, ctx));
+            let (s, ctx, tx, even) = (shared.clone(), cc.egui_ctx.clone(), tx.clone(), even.clone());
+            std::thread::spawn(move || download_worker(s, ctx, tx, even));
         }
         start_setup(shared.clone(), cc.egui_ctx.clone(), settings.lang);
         {
@@ -222,8 +224,6 @@ impl App {
                 std::thread::sleep(Duration::from_millis(1500));
             });
         }
-        let even = Arc::new(AtomicBool::new(settings.even_volume));
-        let (tx, rx) = channel();
         {
             let (s, ctx, even, lang) = (shared.clone(), cc.egui_ctx.clone(), even.clone(), settings.lang);
             std::thread::spawn(move || usb_worker(s, rx, ctx, even, lang));
@@ -249,7 +249,6 @@ impl App {
                 let (rgba, w, h) = decode_icon();
                 cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba), Default::default())
             },
-            storage: (download::music_dir_size(), Instant::now()),
             note: None,
             saved: String::new(),
         }
@@ -428,7 +427,8 @@ fn usb_worker(shared: Arc<Mutex<Shared>>, rx: Receiver<Cmd>, ctx: egui::Context,
         let letter = drive.as_ref().map(|d| d.letter.clone());
         if letter != last_letter {
             last_letter = letter;
-            if let Some(d) = &drive {
+            let downloading = shared.lock().unwrap().songs.iter().any(|s| matches!(s.status, Status::Downloading(p) if (0.0..1.0).contains(&p)));
+            if let (Some(d), false) = (&drive, downloading) {
                 usbfs::clean_partials(&d.root());
             }
             rescan = true;
@@ -439,7 +439,6 @@ fn usb_worker(shared: Arc<Mutex<Shared>>, rx: Receiver<Cmd>, ctx: egui::Context,
             let root = d.root();
             busy(Some(tr(lang, "Updating the USB drive…").into()));
             let r = match cmd {
-                Cmd::Move(files, to) => usbfs::move_songs(&files, &root, &to),
                 Cmd::Reorder(files) => usbfs::reorder(&files),
                 Cmd::Delete(files) => usbfs::delete_songs(&files),
                 Cmd::CreateFolder(name) => std::fs::create_dir_all(usbfs::folder_dir(&root, &name)).map_err(|e| e.to_string()),
@@ -516,7 +515,8 @@ fn usb_worker(shared: Arc<Mutex<Shared>>, rx: Receiver<Cmd>, ctx: egui::Context,
     }
 }
 
-fn download_worker(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
+/// Looks up links, then downloads each song straight into its folder on the USB drive.
+fn download_worker(shared: Arc<Mutex<Shared>>, ctx: egui::Context, cmds: Sender<Cmd>, even: Arc<AtomicBool>) {
     loop {
         let tools = match tools::locate() {
             Ok(t) => t,
@@ -527,18 +527,28 @@ fn download_worker(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
         };
         let job = {
             let mut sh = shared.lock().unwrap();
+            // Songs only download once a USB drive has been chosen: they go straight onto it.
+            let root = sh.drive.as_ref().map(|d| d.root());
             let pick = sh
                 .songs
                 .iter()
                 .position(|s| s.status == Status::Resolving)
                 .map(|i| (i, true))
-                .or_else(|| sh.songs.iter().position(|s| s.status == Status::Queued).map(|i| (i, false)));
+                .or_else(|| root.as_ref().and_then(|_| sh.songs.iter().position(|s| s.status == Status::Queued)).map(|i| (i, false)));
             pick.map(|(i, resolving)| {
                 sh.songs[i].status = Status::Downloading(if resolving { -1.0 } else { 0.0 });
-                (sh.songs[i].clone(), resolving)
+                let song = sh.songs[i].clone();
+                // Hand out the next track number in that folder.
+                let slot = root.filter(|_| !resolving).map(|root| {
+                    let dir = usbfs::folder_dir(&root, &song.folder);
+                    let n = usbfs::next_number(&dir).max(sh.reserved.get(&dir).map_or(0, |n| n + 1));
+                    sh.reserved.insert(dir, n);
+                    (root, n)
+                });
+                (song, resolving, slot)
             })
         };
-        let Some((song, resolving)) = job else {
+        let Some((song, resolving, slot)) = job else {
             std::thread::sleep(Duration::from_millis(250));
             continue;
         };
@@ -578,34 +588,21 @@ fn download_worker(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
                 }
                 Err(e) => update(&|s| s.status = Status::Failed(e.clone())),
             }
-        } else {
-            let info = download::Info { id: song.id.clone().unwrap_or_default(), title: song.title.clone(), duration: song.duration };
-            match download::download(&tools, &info, |p| update(&|s| s.status = Status::Downloading(p))) {
-                Ok(path) => update(&|s| {
-                    s.file = Some(path.clone());
-                    s.status = Status::Ready;
-                }),
+        } else if let Some((root, n)) = slot {
+            let id = song.id.clone().unwrap_or_default();
+            let r = usbfs::download_song(&tools, &id, &song.title, &root, &song.folder, n, even.load(Ordering::Relaxed), |p| update(&|s| s.status = Status::Downloading(p.min(0.99))));
+            match r {
+                Ok(_) => {
+                    shared.lock().unwrap().songs.retain(|s| s.uid != song.uid);
+                    let _ = cmds.send(Cmd::Rescan);
+                    ctx.request_repaint();
+                }
+                // The drive was pulled out: start the song again on the next drive.
+                Err(_) if !root.is_dir() => update(&|s| s.status = Status::Queued),
                 Err(e) => update(&|s| s.status = Status::Failed(e.clone())),
             }
         }
     }
-}
-
-/// A "move to folder" menu; returns the folder picked.
-fn move_menu(ui: &mut egui::Ui, folders: &[(String, String)], l: Lang, label: &str, except: &str) -> Option<String> {
-    let mut picked = None;
-    ui.menu_button(th(label), |ui| {
-        for (name, shown) in folders.iter().filter(|(n, _)| !same_folder(n, except)) {
-            if ui.button(th(format!("📁 {shown}"))).clicked() {
-                picked = Some(name.clone());
-                ui.close_menu();
-            }
-        }
-        if folders.len() < 2 {
-            ui.label(th(tr(l, "Make another folder first (left side).")));
-        }
-    });
-    picked
 }
 
 fn fmt_secs(s: f64) -> String {
@@ -622,8 +619,8 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Keep a USB drive selected while one is plugged in, and tell the USB worker.
         let usb_drives = self.shared.lock().unwrap().drives.clone();
-        if !self.drive.as_ref().is_some_and(|d| usb_drives.iter().any(|u| &u.letter == d)) {
-            self.drive = usb_drives.first().map(|d| d.letter.clone());
+        if self.drive.is_some() && !self.drive.as_ref().is_some_and(|d| usb_drives.iter().any(|u| &u.letter == d)) {
+            self.drive = None; // unplugged: choose again
             self.selected.clear();
         }
         let drive = self.drive.as_ref().and_then(|d| usb_drives.iter().find(|u| &u.letter == d)).cloned();
@@ -636,10 +633,12 @@ impl eframe::App for App {
             let usb = if sh.usb_letter == self.drive { sh.usb.clone() } else { Vec::new() };
             (sh.songs.clone(), usb, sh.setup_msg.clone(), sh.setup_err.clone(), sh.usb_busy.clone(), sh.usb_msg.clone())
         };
-        if self.storage.1.elapsed() > Duration::from_secs(5) {
-            self.storage = (download::music_dir_size(), Instant::now());
-        }
         self.save_library(&songs);
+        if drive.is_none() {
+            self.choose_drive(ctx, &usb_drives, &songs, setup_msg, setup_err);
+            ctx.request_repaint_after(Duration::from_millis(700));
+            return;
+        }
         let folders = self.all_folders(&usb, &songs);
         if !folders.iter().any(|f| same_folder(f, &self.current)) {
             self.current = folders.first().cloned().unwrap_or_default();
@@ -745,8 +744,7 @@ impl eframe::App for App {
                 App::add_files(&self.shared, ctx, self.current.clone(), dropped);
             }
             ui.add_space(6.0);
-            let shown: Vec<(String, String)> = folders.iter().map(|f| (f.clone(), self.folder_label(f))).collect();
-            self.song_list(ui, &shown, &usb, &songs, drive.is_some(), &mut acts);
+            self.song_list(ui, &usb, &songs, drive.is_some(), &mut acts);
         });
 
         self.apply(acts, &folders, &usb, &songs);
@@ -895,7 +893,7 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn song_list(&mut self, ui: &mut egui::Ui, folders: &[(String, String)], usb: &[UsbFolder], songs: &[Song], has_drive: bool, acts: &mut Vec<Act>) {
+    fn song_list(&mut self, ui: &mut egui::Ui, usb: &[UsbFolder], songs: &[Song], has_drive: bool, acts: &mut Vec<Act>) {
         let l = self.lang;
         let on_usb: Vec<UsbSong> = usb.iter().find(|u| same_folder(&u.name, &self.current)).map(|u| u.songs.clone()).unwrap_or_default();
         let pending: Vec<&Song> = songs.iter().filter(|s| same_folder(&s.folder, &self.current)).collect();
@@ -914,9 +912,6 @@ impl App {
             }
             if !self.selected.is_empty() {
                 ui.label(th(tr(l, "{n} selected").replace("{n}", &self.selected.len().to_string())));
-                if let Some(to) = move_menu(ui, folders, l, tr(l, "📁 Move to ▾"), &self.current) {
-                    acts.push(Act::Move(self.selected.iter().cloned().collect(), to));
-                }
                 if ui.button(th(tr(l, "🗑 Delete"))).clicked() {
                     acts.push(Act::Delete(self.selected.iter().cloned().collect()));
                 }
@@ -934,7 +929,6 @@ impl App {
                 }
             }
         };
-        let current = self.current.clone();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             egui::Grid::new("songs").striped(true).num_columns(6).spacing([10.0, 6.0]).show(ui, |ui| {
                 // Songs already on the drive, in the order the car plays them.
@@ -951,9 +945,6 @@ impl App {
                         }
                         if i + 1 < on_usb.len() && ui.small_button("⬇").on_hover_text(th(tr(l, "Move down"))).clicked() {
                             acts.push(Act::Down(s.path.clone()));
-                        }
-                        if let Some(to) = move_menu(ui, folders, l, "📁", &current) {
-                            acts.push(Act::Move(vec![Key::File(s.path.clone())], to));
                         }
                         if ui.small_button("🗑").on_hover_text(th(tr(l, "Delete from the USB drive"))).clicked() {
                             acts.push(Act::Delete(vec![Key::File(s.path.clone())]));
@@ -978,8 +969,13 @@ impl App {
                                 ui.label(th(tr(l, "Finding…")));
                             });
                         }
+                        Status::Downloading(p) if s.local => {
+                            let _ = p;
+                            ui.spinner();
+                        }
                         Status::Downloading(p) => {
-                            ui.add(egui::ProgressBar::new(*p).desired_width(130.0).show_percentage());
+                            let text = if *p >= 0.9 { tr(l, "Making MP3 on USB…").to_string() } else { format!("{:.0}%", p * 100.0) };
+                            ui.add(egui::ProgressBar::new(*p).desired_width(150.0).text(th(text)));
                         }
                         Status::Ready if !has_drive => {
                             ui.label(thc(tr(l, "🔌 Waiting for USB"), ui.visuals().warn_fg_color)).on_hover_text(th(tr(l, "Downloaded. It's saved to the USB drive as soon as you plug one in.")));
@@ -995,9 +991,6 @@ impl App {
                         }
                     }
                     ui.horizontal(|ui| {
-                        if let Some(to) = move_menu(ui, folders, l, "📁", &current) {
-                            acts.push(Act::Move(vec![Key::Pending(s.uid)], to));
-                        }
                         if s.status != Status::Saving && ui.small_button("🗑").on_hover_text(th(tr(l, "Remove"))).clicked() {
                             acts.push(Act::Delete(vec![Key::Pending(s.uid)]));
                         }
@@ -1057,17 +1050,6 @@ impl App {
                         }
                     }
                 }
-                Act::Move(keys, to) => {
-                    let files: Vec<PathBuf> = keys.iter().filter_map(|k| if let Key::File(p) = k { Some(p.clone()) } else { None }).collect();
-                    if !files.is_empty() {
-                        self.send(Cmd::Move(files, to.clone()));
-                    }
-                    let mut sh = self.shared.lock().unwrap();
-                    for s in sh.songs.iter_mut().filter(|s| keys.contains(&Key::Pending(s.uid)) && s.status != Status::Saving) {
-                        s.folder = to.clone();
-                    }
-                    self.selected.clear();
-                }
                 Act::Delete(keys) => {
                     let files: Vec<PathBuf> = keys.iter().filter_map(|k| if let Key::File(p) = k { Some(p.clone()) } else { None }).collect();
                     let pending: Vec<u64> = keys.iter().filter_map(|k| if let Key::Pending(u) = k { Some(*u) } else { None }).collect();
@@ -1098,6 +1080,55 @@ impl App {
         }
     }
 
+    /// First screen: pick the USB flash drive the songs go onto.
+    fn choose_drive(&mut self, ctx: &egui::Context, drives: &[UsbDrive], songs: &[Song], setup_msg: Option<String>, setup_err: Option<String>) {
+        let l = self.lang;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                let other = if self.lang == Lang::En { "🌐 ไทย" } else { "🌐 English" };
+                if ui.button(other).clicked() {
+                    self.lang = if self.lang == Lang::En { Lang::Th } else { Lang::En };
+                    self.save_settings();
+                }
+            });
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Image::new(&self.logo).fit_to_exact_size(egui::vec2(96.0, 96.0)));
+                ui.heading(egui::RichText::new("Puirkle USB Music").size(28.0).strong());
+                ui.add_space(14.0);
+                if drives.is_empty() {
+                    ui.label(thx(tr(l, "🔌 Plug in a USB flash drive"), 22.0, egui::Color32::PLACEHOLDER));
+                    ui.add_space(6.0);
+                    ui.spinner();
+                    ui.label(th(tr(l, "It shows up here as soon as Windows finds it.")));
+                } else {
+                    ui.label(thx(tr(l, "Choose the USB flash drive to put songs on:"), 22.0, egui::Color32::PLACEHOLDER));
+                    ui.add_space(10.0);
+                    for d in drives {
+                        let label = if d.label.is_empty() { tr(l, "USB drive").to_string() } else { d.label.clone() };
+                        let text = format!("💾  {}  {label}\n{}  ·  {} free of {}", d.letter, d.fs, fmt_bytes(d.free as f64), fmt_bytes(d.total as f64));
+                        if ui.add_sized([420.0, 64.0], egui::Button::new(thx(text, 18.0, egui::Color32::PLACEHOLDER))).clicked() {
+                            self.drive = Some(d.letter.clone());
+                            self.selected.clear();
+                        }
+                        ui.add_space(6.0);
+                    }
+                }
+                let waiting = songs.iter().filter(|s| !matches!(s.status, Status::Failed(_))).count();
+                if waiting > 0 {
+                    ui.add_space(10.0);
+                    ui.label(thc(tr(l, "{n} songs are waiting to go onto the drive.").replace("{n}", &waiting.to_string()), ui.visuals().warn_fg_color));
+                }
+                ui.add_space(10.0);
+                if let Some(m) = setup_msg {
+                    ui.spinner();
+                    ui.label(th(m));
+                } else if let Some(e) = setup_err {
+                    ui.colored_label(ui.visuals().error_fg_color, format!("⚠ {e}"));
+                }
+            });
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn usb_panel(&mut self, ui: &mut egui::Ui, songs: &[Song], usb: &[UsbFolder], drives: &[UsbDrive], drive: Option<&UsbDrive>, need: f64, busy: Option<String>, msg: Option<(bool, String)>) {
         let l = self.lang;
@@ -1113,14 +1144,10 @@ impl App {
                     let label = if d.label.is_empty() { tr(l, "USB drive").to_string() } else { d.label.clone() };
                     format!("{} {label}  ({}, {} free of {})", d.letter, d.fs, fmt_bytes(d.free as f64), fmt_bytes(d.total as f64))
                 };
-                let current = drive.map(name).unwrap_or_default();
-                let before = self.drive.clone();
-                egui::ComboBox::from_id_salt("usb").width(380.0).selected_text(th(current)).show_ui(ui, |ui| {
-                    for d in drives {
-                        ui.selectable_value(&mut self.drive, Some(d.letter.clone()), th(name(d)));
-                    }
-                });
-                if before != self.drive {
+                let writing = songs.iter().any(|s| s.status == Status::Saving || matches!(s.status, Status::Downloading(p) if (0.0..1.0).contains(&p)));
+                ui.label(thx(format!("💾 {}", drive.map(name).unwrap_or_default()), 16.0, GREEN));
+                if ui.add_enabled(!writing, egui::Button::new(th(tr(l, "🔁 Change drive")))).on_hover_text(th(tr(l, "Put the songs on a different USB drive"))).clicked() {
+                    self.drive = None;
                     self.selected.clear();
                 }
                 if let Some(d) = drive {
@@ -1130,8 +1157,7 @@ impl App {
                     if ui.button("⟳").on_hover_text(th(tr(l, "Read the USB drive again"))).clicked() {
                         self.send(Cmd::Rescan);
                     }
-                    let saving = songs.iter().any(|s| s.status == Status::Saving);
-                    if ui.add_enabled(!saving, egui::Button::new(th(tr(l, "⏏ Eject")))).on_hover_text(th(tr(l, "Safely remove the USB drive"))).clicked() {
+                    if ui.add_enabled(!writing, egui::Button::new(th(tr(l, "⏏ Eject")))).on_hover_text(th(tr(l, "Safely remove the USB drive"))).clicked() {
                         self.send(Cmd::Eject);
                     }
                 }
@@ -1170,21 +1196,6 @@ impl App {
         let before = self.even_volume;
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.even_volume, th(tr(l, "Even volume"))).on_hover_text(th(tr(l, "Every song plays at the same loudness, so you don't have to touch the volume while driving.")));
-            ui.separator();
-            if ui.button(th(tr(l, "📂 Open MP3 folder"))).clicked() {
-                let _ = std::process::Command::new("explorer").arg(download::music_dir()).spawn();
-            }
-            let any_busy = songs.iter().any(Song::busy);
-            if self.storage.0 > 0
-                && ui
-                    .add_enabled(!any_busy, egui::Button::new(th(tr(l, "🗑 Clean up {size}").replace("{size}", &fmt_bytes(self.storage.0 as f64)))))
-                    .on_hover_text(th(tr(l, "Delete the downloaded MP3s from this PC. Songs already on the USB drive stay there.")))
-                    .clicked()
-            {
-                download::clear_music_dir();
-                download::clean_leftovers();
-                self.storage = (download::music_dir_size(), Instant::now());
-            }
         });
         if before != self.even_volume {
             self.save_settings();
@@ -1202,7 +1213,7 @@ impl App {
             } else if drive.is_some() && pending == 0 && on_usb > 0 {
                 ui.label(thc(tr(l, "✔ All songs are on the USB drive. Press ⏏ Eject before unplugging it."), GREEN));
             } else if drive.is_some() {
-                ui.label(th(tr(l, "Songs are saved to the USB drive automatically as they finish downloading.")));
+                ui.label(th(tr(l, "Songs download straight into their folder on the USB drive.")));
             }
         });
     }
@@ -1255,6 +1266,36 @@ mod tests {
         assert!(same_folder("A:B", "A_B"));
         assert!(!same_folder("", "Rock"));
         assert!(same_folder("", ""));
+    }
+
+    /// A real download straight onto a drive. Run by hand:
+    /// PUIRKLE_TEST_URL=<link> PUIRKLE_TEST_ROOT=H:\ cargo test -p puirkle-usb-music real_download -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_download_straight_to_drive() {
+        let tools = tools::locate().expect("tools");
+        let url = std::env::var("PUIRKLE_TEST_URL").expect("PUIRKLE_TEST_URL");
+        let root = PathBuf::from(std::env::var("PUIRKLE_TEST_ROOT").expect("PUIRKLE_TEST_ROOT"));
+        let folder = std::env::var("PUIRKLE_TEST_FOLDER").unwrap_or_else(|_| "Test".into());
+        let info = download::resolve(&tools, &url).unwrap().remove(0);
+        println!("song: {} ({:?} s)", info.title, info.duration);
+        let start = Instant::now();
+        let mut last = -1;
+        let dir = usbfs::folder_dir(&root, &folder);
+        let path = usbfs::download_song(&tools, &info.id, &info.title, &root, &folder, usbfs::next_number(&dir), true, |p| {
+            let pct = (p * 100.0) as i32;
+            if pct / 10 != last / 10 {
+                println!("{pct}% after {:.0} s", start.elapsed().as_secs_f64());
+                last = pct;
+            }
+        })
+        .unwrap();
+        let len = download::duration(&tools, &path).unwrap();
+        println!("saved {} ({} MB, {:.0} s long) in {:.0} s", path.display(), path.metadata().unwrap().len() / 1048576, len, start.elapsed().as_secs_f64());
+        assert!(path.starts_with(&root));
+        assert!((len - info.duration.unwrap_or(len)).abs() < 3.0);
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("~puirkle")).collect();
+        assert!(left.is_empty(), "temp files left on the drive");
     }
 
     /// Saves real files through FFmpeg into a temp folder standing in for the USB drive.

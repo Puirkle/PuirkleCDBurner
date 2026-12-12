@@ -64,18 +64,15 @@ Only download music you have the right to copy.
 
 ## 💾 Puirkle USB Music (second app)
 
-The same idea for a USB flash drive instead of a disc (`usb\`). Songs go **straight onto the drive**.
+The same idea for a USB flash drive instead of a disc (`usb\`). Songs download **straight onto the drive**; nothing is kept on the PC.
 
-1. Plug in the USB drive. Folders that already have music on it show up on the left, with their songs.
+1. Plug in the USB drive and choose it on the first screen. Folders that already have music on it show up on the left, with their songs.
 2. Make new folders with **➕ Folder** (for example *Rock*, *ลูกทุ่ง*). Rename ✏ or delete 🗑 them.
-3. Pick a folder and paste YouTube links (or **🎵 Add MP3 files…** / drag files in). Each song is saved into that folder
-   on the drive as soon as it finishes downloading, and the copy on the PC is deleted.
-4. Move songs to another folder with **📁** (or tick several and use **📁 Move to ▾**), reorder them with ⬆⬇, or delete them.
-5. Press **⏏ Eject** before unplugging.
+3. Pick a folder and paste YouTube links (or **🎵 Add MP3 files…** / drag files in). Each song downloads directly into that folder on the drive.
+4. Reorder songs with ⬆⬇ or delete them. Press **⏏ Eject** before unplugging.
 
-Songs are saved as `E:\Rock\001 - Song.mp3`, `002 - …`: 192 kbps CBR MP3 with ID3v2.3 tags, even volume if ticked.
-Reordering renumbers the folder's files so the car plays them in that order. Files that aren't music are never touched.
-If no drive is plugged in, songs still download and are saved to the next drive you plug in.
+Songs are saved as `E:\Rock\001 - Song.mp3`, `002 - …`: 192 kbps CBR MP3, 44.1 kHz, ID3v2.3 + ID3v1 tags with the track number, even volume if ticked.
+While a song downloads it is a hidden `~puirkle-…` temp file, renamed only when complete, so a pulled-out drive never has half a song with a real name.
 The app warns when the songs won't fit, when the drive isn't FAT32 (many car stereos need FAT32), and when a folder has more than 255 songs.
 
 ## Installer
