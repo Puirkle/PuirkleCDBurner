@@ -62,9 +62,23 @@ Burning uses IMAPI2, the CD/DVD engine built into Windows.
 
 Only download music you have the right to copy.
 
+## 💾 Puirkle USB Music (second app)
+
+The same idea for a USB flash drive instead of a disc (`usb\`).
+
+1. Make folders on the left (**➕ Folder**), for example *Rock*, *ลูกทุ่ง*, *Chill*. Rename ✏, reorder ⬆⬇ or delete 🗑 them.
+2. Pick a folder and paste YouTube links (or **🎵 Add MP3 files…** / drag files in). New songs go into the folder you picked.
+3. Move songs between folders with the **📁** button on each row, or tick several and use **📁 Move to ▾**.
+4. Plug in the USB drive and press **💾 Copy to USB**. If songs are still downloading it waits and copies when they're done.
+
+On the drive you get `E:\Rock\001 - Song.mp3`, `002 - …` in your order: 192 kbps CBR MP3 with ID3v2.3 tags, even volume if ticked.
+**Replace old songs in these folders** clears the MP3s in same-named folders first so nothing is doubled; other files are left alone.
+The app warns when the songs won't fit, when the drive isn't FAT32 (many car stereos need FAT32), and when a folder has more than 255 songs.
+Folders and songs are remembered between runs (`%LOCALAPPDATA%\PuirkleUSBMusic`). MP3s download to `Music\PuirkleUSBMusic`.
+
 ## Installer
 
-`dist\PuirkleCDBurner-Setup.exe` is a single file with the app inside it. Double-click it and press **Install**.
+`dist\PuirkleCDBurner-Setup.exe` and `dist\PuirkleUSBMusic-Setup.exe` each carry their app inside them. Double-click it and press **Install**.
 It installs only for the current user, so there's no admin prompt. It goes to `%LOCALAPPDATA%\Programs\PuirkleCDBurner`
 and adds Start-menu and desktop shortcuts plus an entry in **Settings → Apps** for uninstalling.
 Uninstalling keeps your MP3s.
@@ -78,5 +92,5 @@ Uninstalling keeps your MP3s.
 .\build-installer.ps1
 ```
 
-This builds the app, then the installer that carries it, into `dist\`. `cargo test` runs the disc-capacity tests.
+This builds both apps, then an installer for each, into `dist\`. `cargo test` runs the disc-capacity tests.
 The logo concepts and icon source live in `branding\` (`make_concepts.py` regenerates them).

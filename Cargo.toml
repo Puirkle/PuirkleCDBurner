@@ -4,7 +4,7 @@ version = "0.2.3"
 edition = "2021"
 
 [workspace]
-members = ["installer"]
+members = ["installer", "usb"]
 
 [dependencies]
 eframe = "0.31"

@@ -1,0 +1,29 @@
+[package]
+name = "puirkle-usb-music"
+version = "0.1.0"
+edition = "2021"
+description = "Paste YouTube links, sort songs into folders, copy car-ready MP3s to a USB flash drive"
+
+[[bin]]
+name = "puirkle-usb-music"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.31"
+image = { version = "0.25", default-features = false, features = ["png"] }
+ureq = "3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+rfd = "0.15"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+winresource = "0.1"

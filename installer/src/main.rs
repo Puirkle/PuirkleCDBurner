@@ -1,6 +1,7 @@
-//! Puirkle CD Burner installer / uninstaller. Per-user install, no admin needed.
-//!   PuirkleCDBurner-Setup.exe              install (window)
-//!   PuirkleCDBurner-Setup.exe --silent     install without a window
+//! Installer / uninstaller for Puirkle CD Burner or Puirkle USB Music (chosen at
+//! build time, see build.rs). Per-user install, no admin needed.
+//!   <App>-Setup.exe                        install (window)
+//!   <App>-Setup.exe --silent               install without a window
 //!   uninstall.exe --uninstall [--silent]   remove it again
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -14,13 +15,15 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::*;
 
 static APP_EXE: &[u8] = include_bytes!(env!("PUIRKLE_APP_EXE"));
-static ICON_PNG: &[u8] = include_bytes!("../../branding/icon-256.png");
+static ICON_PNG: &[u8] = include_bytes!(env!("PUIRKLE_ICON_PNG"));
 
-const NAME: &str = "Puirkle CD Burner";
-const EXE: &str = "PuirkleCDBurner.exe";
-const PROCESS: &str = "PuirkleCDBurner.exe";
-const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PuirkleCDBurner";
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const NAME: &str = env!("PUIRKLE_NAME");
+/// Folder, exe and registry name: PuirkleCDBurner / PuirkleUSBMusic.
+const ID: &str = env!("PUIRKLE_ID");
+const TAGLINE: &str = env!("PUIRKLE_TAGLINE");
+const EXE: &str = concat!(env!("PUIRKLE_ID"), ".exe");
+const UNINSTALL_KEY: &str = concat!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\", env!("PUIRKLE_ID"));
+const VERSION: &str = env!("PUIRKLE_VERSION");
 const NO_WINDOW: u32 = 0x0800_0000;
 
 fn local_appdata() -> PathBuf {
@@ -32,7 +35,7 @@ fn install_dir() -> PathBuf {
     if let Ok(d) = std::env::var("PUIRKLE_INSTALL_DIR") {
         return PathBuf::from(d);
     }
-    local_appdata().join("Programs").join("PuirkleCDBurner")
+    local_appdata().join("Programs").join(ID)
 }
 
 fn known_folder(id: &windows::core::GUID) -> Result<PathBuf, String> {
@@ -55,7 +58,7 @@ fn make_shortcut(lnk: &Path, target: &Path) -> Result<(), String> {
         link.SetPath(&HSTRING::from(target.as_os_str())).map_err(|e| e.message())?;
         link.SetWorkingDirectory(&HSTRING::from(target.parent().unwrap().as_os_str())).map_err(|e| e.message())?;
         link.SetIconLocation(&HSTRING::from(target.as_os_str()), 0).map_err(|e| e.message())?;
-        link.SetDescription(&HSTRING::from("Paste YouTube links, burn a CD")).map_err(|e| e.message())?;
+        link.SetDescription(&HSTRING::from(TAGLINE)).map_err(|e| e.message())?;
         let file: IPersistFile = link.cast().map_err(|e| e.message())?;
         file.Save(&HSTRING::from(lnk.as_os_str()), true).map_err(|e| e.message())?;
     }
@@ -102,13 +105,13 @@ fn register(dir: &Path) -> Result<(), String> {
 }
 
 fn close_running_app() {
-    let _ = std::process::Command::new("taskkill").creation_flags(NO_WINDOW).args(["/IM", PROCESS, "/F"]).output();
+    let _ = std::process::Command::new("taskkill").creation_flags(NO_WINDOW).args(["/IM", EXE, "/F"]).output();
     std::thread::sleep(std::time::Duration::from_millis(400));
 }
 
 fn install(desktop: bool, step: &dyn Fn(&str)) -> Result<PathBuf, String> {
     let dir = install_dir();
-    step("Closing Puirkle CD Burner if it's open…");
+    step(&format!("Closing {NAME} if it's open…"));
     close_running_app();
     step("Copying files…");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Can't create {}: {e}", dir.display()))?;
@@ -134,7 +137,7 @@ fn install(desktop: bool, step: &dyn Fn(&str)) -> Result<PathBuf, String> {
 
 fn uninstall(remove_tools: bool, step: &dyn Fn(&str)) -> Result<(), String> {
     let dir = install_dir();
-    step("Closing Puirkle CD Burner if it's open…");
+    step(&format!("Closing {NAME} if it's open…"));
     close_running_app();
     step("Removing shortcuts…");
     if let Ok((start, desk)) = shortcut_paths() {
@@ -146,7 +149,7 @@ fn uninstall(remove_tools: bool, step: &dyn Fn(&str)) -> Result<(), String> {
     }
     if remove_tools {
         step("Removing the music tools…");
-        let _ = std::fs::remove_dir_all(local_appdata().join("PuirkleCDBurner"));
+        let _ = std::fs::remove_dir_all(local_appdata().join(ID));
     }
     step("Removing files…");
     let _ = std::fs::remove_file(dir.join(EXE));
@@ -236,10 +239,11 @@ impl eframe::App for Ui {
 
             match &stage {
                 Stage::Ask if self.uninstalling => {
-                    ui.label(egui::RichText::new("Remove Puirkle CD Burner from this PC?").size(18.0));
+                    ui.label(egui::RichText::new(format!("Remove {NAME} from this PC?")).size(18.0));
                     ui.add_space(6.0);
-                    ui.checkbox(&mut self.remove_tools, "Also remove the downloaded music tools (~160 MB)");
-                    ui.label(egui::RichText::new("Your MP3s in Music\\PuirkleCDBurner are kept.").weak());
+                    let what = if ID == "PuirkleCDBurner" { "Also remove the downloaded music tools and settings (~160 MB)" } else { "Also remove its settings and saved song list" };
+                    ui.checkbox(&mut self.remove_tools, what);
+                    ui.label(egui::RichText::new(format!("Your MP3s in Music\\{ID} are kept.")).weak());
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
                         if ui.add(big_button("Uninstall")).clicked() {
@@ -251,13 +255,13 @@ impl eframe::App for Ui {
                     });
                 }
                 Stage::Ask => {
-                    ui.label(egui::RichText::new("Paste YouTube links, burn a CD. Ready in a few seconds.").size(18.0));
+                    ui.label(egui::RichText::new(TAGLINE).size(18.0));
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new(format!("Installs to {}", install_dir().display())).weak());
                     ui.label(egui::RichText::new("Just for you, no admin rights needed.").weak());
                     ui.add_space(8.0);
                     ui.checkbox(&mut self.desktop, "Put a shortcut on the desktop");
-                    ui.checkbox(&mut self.launch, "Open Puirkle CD Burner when done");
+                    ui.checkbox(&mut self.launch, format!("Open {NAME} when done"));
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
                         if ui.add(big_button("Install")).clicked() {
@@ -275,7 +279,7 @@ impl eframe::App for Ui {
                     });
                 }
                 Stage::Done => {
-                    let msg = if self.uninstalling { "✔ Puirkle CD Burner was removed." } else { "✔ Installed! Find it in the Start menu." };
+                    let msg = if self.uninstalling { format!("✔ {NAME} was removed.") } else { "✔ Installed! Find it in the Start menu.".to_string() };
                     ui.label(egui::RichText::new(msg).size(20.0).color(egui::Color32::from_rgb(80, 200, 120)));
                     ui.add_space(14.0);
                     if ui.add(big_button(if self.uninstalling || !self.launch { "Close" } else { "Open it now" })).clicked() {
@@ -333,14 +337,14 @@ fn main() -> eframe::Result {
     let (rgba, w, h) = decode_icon();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(if uninstalling { "Uninstall Puirkle CD Burner" } else { "Install Puirkle CD Burner" })
+            .with_title(if uninstalling { format!("Uninstall {NAME}") } else { format!("Install {NAME}") })
             .with_inner_size([560.0, 380.0])
             .with_resizable(false)
             .with_icon(egui::IconData { rgba, width: w, height: h }),
         ..Default::default()
     };
     eframe::run_native(
-        "Puirkle CD Burner Setup",
+        &format!("{NAME} Setup"),
         options,
         Box::new(move |cc| {
             let mut style = (*cc.egui_ctx.style()).clone();

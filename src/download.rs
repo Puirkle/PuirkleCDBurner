@@ -12,9 +12,17 @@ pub struct Info {
 }
 
 /// Where finished MP3s are kept: `%USERPROFILE%\Music\PuirkleCDBurner`.
+static MUSIC_FOLDER: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Which folder under Music this app keeps its MP3s in (default PuirkleCDBurner).
+#[allow(dead_code)]
+pub fn set_music_folder(name: &'static str) {
+    let _ = MUSIC_FOLDER.set(name);
+}
+
 pub fn music_dir() -> PathBuf {
     let home = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
-    let dir = PathBuf::from(home).join("Music").join("PuirkleCDBurner");
+    let dir = PathBuf::from(home).join("Music").join(MUSIC_FOLDER.get().copied().unwrap_or("PuirkleCDBurner"));
     let _ = std::fs::create_dir_all(&dir);
     dir
 }

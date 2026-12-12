@@ -1,5 +1,5 @@
-# Builds the app, signs it, packs it into the installer, signs that.
-# Output: dist\PuirkleCDBurner-Setup.exe  (publisher: Puirkle)
+# Builds both apps, signs them, packs each into its installer, signs those.
+# Output: dist\PuirkleCDBurner-Setup.exe and dist\PuirkleUSBMusic-Setup.exe  (publisher: Puirkle)
 # Exit codes are checked explicitly (cargo writes progress to stderr, which "Stop" would treat as failure in PowerShell 5.1).
 Set-Location $PSScriptRoot
 
@@ -14,14 +14,21 @@ function Sign-File($path, $desc) {
     if ($LASTEXITCODE -ne 0) { throw "Signing $path failed" }
 }
 
-cargo build --release -p puirkle-cd-burner
-if ($LASTEXITCODE -ne 0) { throw "App build failed" }
-Sign-File target\release\puirkle-cd-burner.exe "Puirkle CD Burner"
-
-cargo build --release -p puirkle-setup
-if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
 New-Item -ItemType Directory -Force dist | Out-Null
-Copy-Item target\release\PuirkleCDBurner-Setup.exe dist\ -Force
-Sign-File dist\PuirkleCDBurner-Setup.exe "Puirkle CD Burner Setup"
+$apps = @(
+    @{ Product = "cd";  Package = "puirkle-cd-burner"; Exe = "puirkle-cd-burner.exe"; Name = "Puirkle CD Burner"; Setup = "PuirkleCDBurner-Setup.exe" },
+    @{ Product = "usb"; Package = "puirkle-usb-music"; Exe = "puirkle-usb-music.exe"; Name = "Puirkle USB Music"; Setup = "PuirkleUSBMusic-Setup.exe" }
+)
+foreach ($a in $apps) {
+    cargo build --release -p $a.Package
+    if ($LASTEXITCODE -ne 0) { throw "$($a.Name) build failed" }
+    Sign-File "target\release\$($a.Exe)" $a.Name
 
-Write-Host "Done: dist\PuirkleCDBurner-Setup.exe (signed by Puirkle)"
+    $env:PUIRKLE_PRODUCT = $a.Product
+    cargo build --release -p puirkle-setup
+    if ($LASTEXITCODE -ne 0) { throw "$($a.Name) installer build failed" }
+    Copy-Item target\release\PuirkleCDBurner-Setup.exe "dist\$($a.Setup)" -Force
+    Sign-File "dist\$($a.Setup)" "$($a.Name) Setup"
+    Write-Host "Done: dist\$($a.Setup) (signed by Puirkle)"
+}
+Remove-Item Env:\PUIRKLE_PRODUCT
